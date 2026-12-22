@@ -295,6 +295,9 @@ python critica.py roteiro.txt --referencia pauta.md   # confere os fatos
   API **não aceita caminho do cliente**: sem autenticação, `git log` de
   pasta arbitrária seria vazamento.
 - O palpite de próximo passo é só texto; nada escreve no PROJECTS.md.
+- **Planejamento não é trabalho:** o `git status` da coleta ignora as pastas
+  de `IGNORAR_NO_STATUS` em `recap.py` (hoje `docs/brainstorm`), para um
+  projeto parado com o brainstorm fora do git não parecer andando.
 - **Tempo de cada etapa:** o `recap.py` mede a coleta e cada agente
   (Revisor, Crítico, Roteirista) e grava `recap_<data>_etapas.md` ao lado da
   saída, com o texto de CADA agente e os dados da semana — é onde se confere,
@@ -458,6 +461,8 @@ python podcast.py roteiro.txt --motor tom      # demonstração, sem baixar voz
   presença em 3 kHz, via FFT), fade de 8 ms em cada emenda para não estalar,
   pausa maior quando **troca** de apresentador, trilha em loop que entra alta
   na abertura e **abaixa por crossfade** sob a fala, e normalização de pico.
+  No encode do MP3, o `loudnorm` do FFmpeg (-16 LUFS, pico -1,5 dBTP) deixa
+  todo episódio no mesmo volume, sem mexer no volume do player.
 
 **Endpoints** (todos reaproveitam o registro de jobs e o `GET /status/{id}`):
 

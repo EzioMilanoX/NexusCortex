@@ -1062,7 +1062,8 @@ def normalizar(sinal: np.ndarray, pico: float = 0.89) -> np.ndarray:
 
     Escolha consciente: medir LUFS de verdade (ITU-R BS.1770) exigiria uma
     dependência a mais, e para um programa de voz + trilha o pico em -1 dBFS
-    já entrega um arquivo com volume consistente e sem clipping.
+    já entrega um arquivo com volume consistente e sem clipping. O volume
+    percebido (LUFS) é acertado depois, no encode do MP3 (`LOUDNORM`).
     """
     sinal = np.asarray(sinal, dtype=np.float32)
     if sinal.size == 0:
@@ -1231,6 +1232,13 @@ def montar_programa(
     }
 
 
+# Volume no padrão de podcast: -16 LUFS integrados, pico real em -1,5 dBTP,
+# faixa de loudness 11 LU (o alvo comum de podcast). Passe único do filtro:
+# basta para voz. O `normalizar` da mixagem é por pico; é este filtro, no
+# encode, que põe todo episódio no mesmo volume percebido.
+LOUDNORM = "loudnorm=I=-16:TP=-1.5:LRA=11"
+
+
 def comando_mp3(
     binario: str,
     wav: Path,
@@ -1239,6 +1247,8 @@ def comando_mp3(
     bitrate: str = "192k",
     tags: dict[str, str] | None = None,
     capa: Path | None = None,
+    loudnorm: str | None = LOUDNORM,
+    taxa: int | None = None,
 ) -> list[str]:
     """Monta a linha do FFmpeg: WAV -> MP3 mono, com tags ID3v2.3 e capa.
 
@@ -1246,12 +1256,20 @@ def comando_mp3(
     player lê, inclusive o leitor de tags do Android. A capa entra como
     imagem anexada (APIC "Cover (front)"), que o player mostra no lugar
     da capa do álbum.
+
+    `loudnorm` (None desliga) é o filtro de volume do episódio. Ele trabalha
+    reamostrado a 192 kHz e, sem `-ar`, o MP3 sairia a 48 kHz; `taxa` (a do
+    WAV) devolve o arquivo à taxa original.
     """
     argv = [binario, "-y", "-loglevel", "error", "-i", str(wav)]
     if capa is not None:
         argv += ["-i", str(capa), "-map", "0:a", "-map", "1:v", "-c:v", "png",
                  "-metadata:s:v", "title=Album cover",
                  "-metadata:s:v", "comment=Cover (front)"]
+    if loudnorm:
+        argv += ["-af", loudnorm]
+        if taxa:
+            argv += ["-ar", str(taxa)]
     argv += ["-codec:a", "libmp3lame", "-b:a", bitrate, "-ac", "1"]
     if tags or capa is not None:
         argv += ["-id3v2_version", "3"]
@@ -1288,17 +1306,29 @@ def exportar_mp3(
     if capa is not None and not Path(capa).is_file():
         capa = None
     try:
-        resultado = subprocess.run(
-            comando_mp3(binario, wav, destino, bitrate=bitrate, tags=tags, capa=capa),
-            capture_output=True,
-            text=True,
-            timeout=600,
-            shell=False,
-            stdin=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return destino if resultado.returncode == 0 and destino.exists() else None
+        with wave.open(str(wav), "rb") as arquivo:
+            taxa: int | None = arquivo.getframerate()
+    except (OSError, EOFError, wave.Error):
+        taxa = None  # o FFmpeg ainda lê; só a taxa de saída fica a dele
+    # Com o volume no padrão primeiro; se esse encode falhar, sai como antes,
+    # sem o filtro. Visto: o LAME aborta com áudio mudo de menos de 3 s depois
+    # do loudnorm — episódio de verdade não é assim, mas o MP3 não pode sumir.
+    for filtro in (LOUDNORM, None):
+        try:
+            resultado = subprocess.run(
+                comando_mp3(binario, wav, destino, bitrate=bitrate, tags=tags, capa=capa,
+                            loudnorm=filtro, taxa=taxa),
+                capture_output=True,
+                text=True,
+                timeout=600,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if resultado.returncode == 0 and destino.exists():
+            return destino
+    return None
 
 
 # ---------------------------------------------------------------------------

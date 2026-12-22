@@ -69,6 +69,10 @@ _STATUS_POR_EMOJI = {
 }
 # Status em que ficar sem commit é o esperado — não entra como "parado".
 _STATUS_QUIETOS = frozenset({"pausado", "ideia"})
+# Pastas que o `git status` da coleta não conta como "alterado sem commit":
+# planejamento (o brainstorm de cada projeto fica fora do git de propósito)
+# não é trabalho no projeto, e com ele um projeto parado parecia andando.
+IGNORAR_NO_STATUS = ("docs/brainstorm",)
 
 
 class ErroRecap(RuntimeError):
@@ -182,6 +186,16 @@ def ler_projects_md(caminho: Path) -> dict[str, dict]:
     return projetos
 
 
+def comando_status(ignorar: tuple[str, ...] = IGNORAR_NO_STATUS) -> list[str]:
+    """`git status --porcelain` sem as pastas de `ignorar` (pathspec de exclusão).
+
+    Pasta não rastreada que só tem coisa ignorada some da saída; se tiver
+    outro arquivo junto (ex.: `docs/` com brainstorm e um manual novo), a
+    linha `?? docs/` continua lá e conta como alteração.
+    """
+    return ["status", "--porcelain", "--", ".", *(f":(exclude){p}" for p in ignorar)]
+
+
 def coletar_estado(raiz: Path, dias: int = 7, git: Git | None = None) -> list[EstadoProjeto]:
     """Junta, por projeto, o git da janela e a linha do PROJECTS.md.
 
@@ -220,7 +234,7 @@ def coletar_estado(raiz: Path, dias: int = 7, git: Git | None = None) -> list[Es
                 pasta, ["log", "-1", "--date=short", "--pretty=format:%ad"]
             ).strip()
             estado.alteracoes_locais = sum(
-                1 for ln in git(pasta, ["status", "--porcelain"]).splitlines() if ln.strip()
+                1 for ln in git(pasta, comando_status()).splitlines() if ln.strip()
             )
         estados.append(estado)
     return estados

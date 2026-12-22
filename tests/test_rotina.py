@@ -5,13 +5,16 @@ FFmpeg obrigatório: as chamadas externas são falsas."""
 
 from __future__ import annotations
 
+import re
 import shutil
 import sqlite3
 import struct
+import subprocess
 import zlib
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import gpu
@@ -243,6 +246,48 @@ def test_comando_mp3_sem_tags_e_o_de_antes(tmp_path):
     assert "-id3v2_version" not in argv and "-map" not in argv
 
 
+def test_comando_mp3_normaliza_o_volume_e_mantem_a_taxa(tmp_path):
+    argv = podcast.comando_mp3("ffmpeg", tmp_path / "p.wav", tmp_path / "p.mp3", taxa=22050)
+    assert argv[argv.index("-af") + 1] == "loudnorm=I=-16:TP=-1.5:LRA=11"
+    assert argv[argv.index("-ar") + 1] == "22050"
+    assert argv.index("-af") < argv.index("-codec:a")  # filtro antes do encoder
+    sem = podcast.comando_mp3("ffmpeg", tmp_path / "p.wav", tmp_path / "p.mp3", loudnorm=None)
+    assert "-af" not in sem and "-ar" not in sem
+
+
+def test_exportar_mp3_passa_a_taxa_do_wav(tmp_path, monkeypatch):
+    wav = podcast.escrever_wav(tmp_path / "p.wav", podcast.silencio(0.1), taxa=16000)
+    recebido = {}
+
+    def run_falso(argv, **kwargs):
+        recebido["argv"] = argv
+        Path(argv[-1]).write_bytes(b"mp3")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(podcast.shutil, "which", lambda nome: "ffmpeg")
+    monkeypatch.setattr(podcast.subprocess, "run", run_falso)
+    assert podcast.exportar_mp3(wav) == tmp_path / "p.mp3"
+    argv = recebido["argv"]
+    assert "-af" in argv and argv[argv.index("-ar") + 1] == "16000"
+
+
+def test_exportar_mp3_sem_o_filtro_se_o_encode_falhar(tmp_path, monkeypatch):
+    wav = podcast.escrever_wav(tmp_path / "p.wav", podcast.silencio(0.1))
+    tentativas = []
+
+    def run_falso(argv, **kwargs):
+        tentativas.append("-af" in argv)
+        if "-af" in argv:
+            return subprocess.CompletedProcess(argv, 3, "", "lame abortou")
+        Path(argv[-1]).write_bytes(b"mp3")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(podcast.shutil, "which", lambda nome: "ffmpeg")
+    monkeypatch.setattr(podcast.subprocess, "run", run_falso)
+    assert podcast.exportar_mp3(wav) == tmp_path / "p.mp3"
+    assert tentativas == [True, False]
+
+
 def test_capa_e_um_png_valido(tmp_path):
     caminho = podcast.gerar_capa(tmp_path / "capa.png", "Revisão semanal", lado=64)
     dados = caminho.read_bytes()
@@ -317,6 +362,23 @@ def test_mp3_real_tem_tags_e_capa(tmp_path):
     dados = mp3.read_bytes()
     assert dados[:3] == b"ID3" and dados[3] == 3  # ID3v2.3
     assert b"APIC" in dados and b"TALB" in dados
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg não instalado")
+def test_mp3_real_sai_perto_de_16_lufs(tmp_path):
+    """Integração leve: um tom baixo (~-30 LUFS) sai perto de -16 LUFS no MP3."""
+    taxa = podcast.TAXA_PADRAO
+    t = np.arange(taxa * 4, dtype=np.float32) / taxa
+    wav = podcast.escrever_wav(tmp_path / "baixo.wav", 0.03 * np.sin(2 * np.pi * 440 * t), taxa=taxa)
+    mp3 = podcast.exportar_mp3(wav)
+    assert mp3 is not None
+    medida = subprocess.run(
+        [shutil.which("ffmpeg"), "-hide_banner", "-nostats", "-i", str(mp3),
+         "-af", "ebur128", "-f", "null", "-"],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+    ).stderr
+    integrado = float(re.findall(r"I:\s+(-?[\d.]+) LUFS", medida)[-1])
+    assert -18.0 <= integrado <= -14.0
 
 
 def test_cli_player_sem_pasta_da_erro(tmp_path, capsys, monkeypatch):

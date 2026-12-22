@@ -6,6 +6,17 @@ Estúdio de Podcast e a API só no loopback, 2026-11-19).
 
 ## Ainda sem versão
 
+### Volume de podcast e recap mais honesto (2026-12-22)
+
+- **Volume no padrão de podcast:** o MP3 do Estúdio sai com o `loudnorm` do
+  FFmpeg (-16 LUFS integrados, pico real -1,5 dBTP, LRA 11), na mesma taxa
+  do WAV. Todo episódio no mesmo volume, sem mexer no player. Se o encode com
+  o filtro falhar (visto com áudio mudo curto), sai sem ele, como antes.
+- **Recap ignora o que não é trabalho:** a coleta não conta mais
+  `docs/brainstorm/` (o planejamento fora do git) como "alterado sem commit";
+  a lista é `IGNORAR_NO_STATUS` no `recap.py`.
+- Testes: 432 → 438 (+1 pulado sem ruff no venv), sem rede e sem Ollama.
+
 ### Rotina semanal e conferências por código (2026-12-15)
 
 - **Dicionário de pronúncia** (`pronuncia.json` + `pronuncia.py`): siglas,

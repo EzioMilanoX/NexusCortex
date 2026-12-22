@@ -176,6 +176,41 @@ def test_coleta_com_repositorio_de_verdade(tmp_path):
     assert estado.alteracoes_locais == 1 and estado.ultimo_commit
 
 
+def test_status_da_coleta_exclui_o_planejamento(tmp_path):
+    git = _git_falso(GIT_PADRAO)
+    recap.coletar_estado(_montar_raiz(tmp_path), 7, git)
+    status = [args for _, args in git.chamadas if args[0] == "status"]
+    assert status and all(":(exclude)docs/brainstorm" in args for args in status)
+    assert recap.comando_status(("a", "b/c"))[-2:] == [":(exclude)a", ":(exclude)b/c"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git não instalado")
+def test_brainstorm_sem_commit_nao_conta_como_trabalho(tmp_path):
+    raiz = tmp_path / "proj"
+    repo = raiz / "Parado"
+    repo.mkdir(parents=True)
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            cwd=repo, check=True, capture_output=True, stdin=subprocess.DEVNULL,
+        )
+
+    git("init", "-q")
+    (repo / "a.txt").write_text("1", encoding="utf-8")
+    git("add", "a.txt")
+    git("commit", "-q", "-m", "feat: antigo")
+    (repo / "docs" / "brainstorm").mkdir(parents=True)
+    (repo / "docs" / "brainstorm" / "plano.md").write_text("plano", encoding="utf-8")
+
+    (estado,) = recap.coletar_estado(raiz, 7)
+    assert estado.alteracoes_locais == 0  # só planejamento: não é trabalho
+
+    (repo / "docs" / "manual.md").write_text("doc de verdade", encoding="utf-8")
+    (estado,) = recap.coletar_estado(raiz, 7)
+    assert estado.alteracoes_locais == 1  # `?? docs/` volta com outro arquivo junto
+
+
 # --------------------------------------------------------------------------
 # Agentes e equipes (montadas de verdade, sem kickoff)
 # --------------------------------------------------------------------------
