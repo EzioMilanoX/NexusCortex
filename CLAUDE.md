@@ -31,7 +31,15 @@ o global (`python -m ruff`) serve.
   semanal + CLI. `critica.py` — equipe do Crítico + CLI.
 - `api.py` — FastAPI: jobs em memória (`_registrar_job`/`/status`), webhook,
   Estúdio de Podcast, fachada OpenAI, ponte Nexus, `/recap` e `/critica`.
-- `podcast.py` — roteiro -> vozes (Piper) -> MP3. `ui.py` — painel Streamlit.
+- `podcast.py` — roteiro -> vozes (Piper) -> MP3 com tags/capa, cópia
+  opcional para a pasta do player. `pronuncia.py` + `pronuncia.json` —
+  dicionário aplicado antes da síntese. `ui.py` — painel Streamlit.
+- `gpu.py` — alarme de GPU lenta antes do job. `storage.py` — histórico de
+  jobs em SQLite (a api grava nas trocas de status/etapa em `_atualizar_job`).
+- `citacoes.py` (IDs `[Sn]` das fontes) e `conferir_codigo.py` (.py gerado
+  testado) — chamados por `main.conferir_entrega` depois do Revisor.
+- Testes: `tests/conftest.py` aponta o banco para uma pasta temporária e
+  desliga o alarme de GPU (`NCX_ALARME_GPU=0`) — nunca tocam o Ollama real.
 
 ## Convenções
 - **Passo essencial mora no código, não na obediência do modelo** (7B):
@@ -45,7 +53,7 @@ o global (`python -m ruff`) serve.
 - A API não tem autenticação: nunca aceitar caminho de disco arbitrário do
   cliente (ver `_caminho_de_projeto` e `recap.raiz_padrao`).
 - Saídas em `output/`; o git ignora `output/*.txt`, `output/podcast/`,
-  `output/recap/` e `output/critica/`.
+  `output/recap/`, `output/critica/` e `output/jobs.sqlite3*`.
 - Atualize o `CHANGELOG.md` a cada mudança visível.
 - Segue as convenções gerais de [../../CLAUDE.md](../../CLAUDE.md).
   Só commitar quando o Enzo pedir.

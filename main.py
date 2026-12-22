@@ -53,6 +53,10 @@ from crewai_tools.security.safe_path import (
 )
 from ddgs import DDGS
 
+import citacoes
+import conferir_codigo
+import gpu
+
 # ---------------------------------------------------------------------------
 # CONFIGURAÇÃO DE CAMINHOS E SISTEMA (CROSS-PLATFORM)
 # ---------------------------------------------------------------------------
@@ -263,7 +267,10 @@ def _ler_fontes(resultados: list[dict]) -> str:
         # foi 1950-51) veio de um blog de consultoria lido junto da Wikipédia.
         # O modelo não tinha como saber qual das duas fontes pesava mais.
         nivel = "FONTE DE REFERÊNCIA" if _eh_referencia(url) else "FONTE SECUNDÁRIA"
-        trechos.append(f"[{nivel}] TEXTO DE {url}:\n{texto}")
+        # Mesmo ID da lista de resultados (mesma URL); o trecho guardado
+        # passa a ser o texto lido, que é o que a conferência compara.
+        sid = citacoes.REGISTRO.registrar(url, texto)
+        trechos.append(f"[{sid}] [{nivel}] TEXTO DE {url}:\n{texto}")
         gasto += len(texto)
 
     if not trechos:
@@ -277,12 +284,12 @@ def _ler_fontes(resultados: list[dict]) -> str:
         "DATAS, NOMES PRÓPRIOS e DEFINIÇÕES devem sair da FONTE DE REFERÊNCIA. "
         "A FONTE SECUNDÁRIA serve para exemplos e aplicações, e não para "
         "corrigir ou contradizer a de referência."
-        if any(t.startswith("[FONTE DE REFERÊNCIA]") for t in trechos)
+        if any("[FONTE DE REFERÊNCIA]" in t.split("\n", 1)[0] for t in trechos)
         else "Nenhuma fonte de referência foi encontrada: trate as datas e os "
         "números abaixo como incertos e diga isso no dossiê."
     )
     return (
-        "\n\n=== TEXTO DAS FONTES (leia e cite daqui) ===\n"
+        "\n\n=== TEXTO DAS FONTES (leia e cite daqui pelo ID, ex.: [S1]) ===\n"
         f"{regra}\n\n" + "\n\n".join(trechos)
     )
 
@@ -301,11 +308,18 @@ def busca_web(query: str) -> str:
     if not resultados:
         return f"Nenhum resultado para '{query}'. Tente outras palavras-chave."
 
+    # Cada resultado ganha um ID curto ([S1]...): citar o ID custa ~3 tokens
+    # contra 15-25 de uma URL, e o código confere depois que ele existe
+    # (citacoes.py).
     lista = "\n\n".join(
-        f"{i}. {r.get('title', '(sem título)')}\n{r.get('href', '')}\n{r.get('body', '')}"
-        for i, r in enumerate(resultados, 1)
+        f"[{citacoes.REGISTRO.registrar(r.get('href', ''), r.get('body', '') or '')}] "
+        f"{r.get('title', '(sem título)')}\n{r.get('href', '')}\n{r.get('body', '')}"
+        for r in resultados
     )
-    return lista + _ler_fontes(resultados)
+    return (
+        "Cite cada fato pelo ID da fonte entre colchetes, ex.: [S1].\n\n"
+        + lista + _ler_fontes(resultados)
+    )
 
 # ---------------------------------------------------------------------------
 # LEITURA DE PÁGINA WEB
@@ -456,7 +470,8 @@ def ler_pagina_web(url: str) -> str:
             "A página não devolveu texto legível (pode ser vídeo, PDF ou "
             "conteúdo carregado por JavaScript). Tente outra fonte."
         )
-    return f"Conteúdo de {url.strip()}:\n\n{limpo}"
+    sid = citacoes.REGISTRO.registrar(url.strip(), limpo)
+    return f"[{sid}] Conteúdo de {url.strip()} (cite como [{sid}]):\n\n{limpo}"
 
 # ---------------------------------------------------------------------------
 # FERRAMENTAS DE DISCO (NÍVEL 1: LER PASTAS E ARQUIVOS LOCAIS)
@@ -785,9 +800,10 @@ def montar_equipe(
             f"Só é possível ler/buscar em DISCO dentro de '{BASE_DIR}'.\n\n"
             "RIGOR (obrigatório): avalie a CREDIBILIDADE de cada fonte; "
             "descarte especulação; e entregue um DOSSIÊ ESTRUTURADO — tópicos, "
-            "cada um com o achado, a FONTE (URL ou caminho do arquivo) e, "
-            "quando for código, o trecho exato. Nunca jogue texto corrido cru "
-            "para o próximo agente."
+            "cada um com o achado, a FONTE e, quando for código, o trecho "
+            "exato. Fonte da web se cita pelo ID curto que a ferramenta deu "
+            "(ex.: [S1]), nunca pela URL; arquivo local, pelo caminho. Nunca "
+            "jogue texto corrido cru para o próximo agente."
         ),
         llm=llm,
         tools=[
@@ -974,7 +990,9 @@ def montar_equipe(
             "ao código.\n"
             "- Se ANÁLISE: escreva um relatório técnico em prosa (título, "
             "seções, conclusão) explicando o que foi encontrado nos "
-            "achados do Pesquisador. NUNCA responda com um script/"
+            "achados do Pesquisador, mantendo depois de cada fato o ID da "
+            "fonte entre colchetes, como veio no dossiê (ex.: [S2]). NUNCA "
+            "invente um ID. NUNCA responda com um script/"
             "programa — isso é sempre errado numa Ação de Análise, mesmo "
             "que o assunto seja um arquivo de código."
         ),
@@ -999,7 +1017,8 @@ def montar_equipe(
             "exatamente. Se ficar em dúvida, prefira devolver o código do "
             "Escritor inteiro a devolver uma explicação sem código.\n"
             "3) Se ANÁLISE: garanta que a saída é um relatório técnico em "
-            "prosa — SEM bloco de código. Se o Escritor entregou código "
+            "prosa — SEM bloco de código, mantendo os IDs de fonte ([S1]) "
+            "onde estão. Se o Escritor entregou código "
             "por engano, reescreva como texto corrido usando os achados "
             "do Pesquisador (disponíveis no contexto desta tarefa)."
         ),
@@ -1321,6 +1340,43 @@ def salvar_relatorio(conteudo: str, tema: str) -> Path:
     arquivo.write_text(conteudo + "\n", encoding="utf-8")
     return arquivo
 
+def _vai_ser_python(conteudo: str, tema: str) -> bool:
+    """O arquivo que salvar_relatorio vai gravar é .py? (mesma regra dele)."""
+    nome = nome_arquivo_pedido(tema)
+    if nome is not None:
+        return Path(nome).suffix.lower() == ".py"
+    if not _parece_codigo(conteudo):
+        return False
+    primeira = conteudo.lstrip().splitlines()[0] if conteudo.strip() else ""
+    return not (primeira.startswith("#!") and ("bash" in primeira or "sh" in primeira))
+
+
+def conferir_entrega(bruto: str, tema: str, *, marco_fontes: int = 0, llm=None) -> tuple[str, dict]:
+    """Passo fixo depois do escolher_saida, antes de salvar:
+
+      - código Python: py_compile + ruff + execução com tempo limite, e UM
+        passe de correção pelo LLM se falhar (conferir_codigo.py);
+      - prosa: todo ID de fonte citado ([S1]) precisa existir entre as fontes
+        que ESTE job leu; ID inventado é marcado e as URLs vão para uma
+        seção "Fontes" no fim (citacoes.py).
+
+    Devolve (texto final, relatório da conferência).
+    """
+    limpo = limpar_saida(bruto)
+    if _vai_ser_python(limpo, tema):
+        corrigir = None
+        if llm is not None:
+            def corrigir(prompt: str) -> str:
+                return str(llm.call(prompt) or "")
+        res = conferir_codigo.testar(limpo, corrigir)
+        return (res.codigo if res.corrigido else bruto), {"codigo": res.como_dict()}
+
+    if _parece_codigo(limpo):
+        return bruto, {}
+    embed = citacoes.embed_ollama if citacoes.lastro_ligado() else None
+    conf = citacoes.conferir(bruto, citacoes.REGISTRO.fontes_desde(marco_fontes), embed=embed)
+    return conf.texto, {"citacoes": conf.como_dict()}
+
 # ---------------------------------------------------------------------------
 # NÚCLEO DE EXECUÇÃO (MAIN)
 # ---------------------------------------------------------------------------
@@ -1332,13 +1388,18 @@ def main() -> int:
     if problema:
         print(f"[Cortexus] ERRO: {problema}")
         return 1
+    medicao = gpu.verificar_gpu(OLLAMA_URL, MODELO_OLLAMA)
+    print(f"[Cortexus] {medicao.mensagem}")
+    if not medicao.ok:
+        return 1
 
     # Inicia a conexão com o Ollama local (fábrica compartilhada com a api.py)
     llm = criar_llm()
 
     print(f"[Cortexus] Iniciando a equipe para o tema: {tema}\n")
     equipe = montar_equipe(tema, llm)
-    
+    marco = citacoes.REGISTRO.marco()
+
     try:
         crew_output = equipe.kickoff()
     except Exception as erro:
@@ -1347,9 +1408,28 @@ def main() -> int:
 
     # escolher_saida recupera o código se o Revisor o tiver apagado (Bug 1);
     # salvar_relatorio já aplica limpar_saida internamente.
-    arquivo = salvar_relatorio(escolher_saida(crew_output, tema), tema)
+    final, conferencia = conferir_entrega(
+        escolher_saida(crew_output, tema), tema, marco_fontes=marco, llm=llm
+    )
+    arquivo = salvar_relatorio(final, tema)
     print(f"\n[Cortexus] Concluído! Arquivo salvo em: {arquivo}")
+    _mostrar_conferencia(conferencia)
     return 0
+
+
+def _mostrar_conferencia(conferencia: dict) -> None:
+    codigo = conferencia.get("codigo")
+    if codigo:
+        situacao = "ok" if codigo["ok"] else "com problemas: " + " | ".join(codigo["problemas"])
+        extra = " (corrigido num passe do LLM)" if codigo["corrigido"] else ""
+        print(f"[Cortexus] Código conferido{extra}: {situacao}")
+    cit = conferencia.get("citacoes")
+    if cit and cit["citadas"]:
+        print(f"[Cortexus] Fontes citadas: {', '.join(cit['citadas'])}")
+        if cit["inexistentes"]:
+            print(f"[Cortexus] [!] IDs sem fonte (marcados no arquivo): {', '.join(cit['inexistentes'])}")
+        if cit["sem_lastro"]:
+            print(f"[Cortexus] [!] {len(cit['sem_lastro'])} frase(s) sem lastro (marcadas no arquivo)")
 
 if __name__ == "__main__":
     raise SystemExit(main())

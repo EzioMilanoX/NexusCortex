@@ -33,6 +33,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -40,6 +41,7 @@ from pathlib import Path
 
 from crewai import LLM, Crew, Process, Task
 
+import gpu
 import main
 import podcast as estudio
 from especialistas import (
@@ -386,18 +388,41 @@ def gerar_recap(
     git: Git | None = None,
     pasta_saida: Path | None = None,
 ) -> dict:
-    """Coleta, roda a equipe e salva. Fonte única do CLI e do POST /recap."""
+    """Coleta, roda a equipe e salva. Fonte única do CLI e do POST /recap.
+
+    Mede o tempo de cada etapa (coleta e uma por agente, pelo `task_callback`
+    da crew) e grava, ao lado da saída, um `_etapas.md` com os tempos e o
+    texto de CADA agente: é o que deixa conferir, contra os commits, se o
+    Crítico cortou o progresso que o Revisor inventou.
+    """
     if not 1 <= dias <= DIAS_MAX:
         raise ErroRecap(f"dias deve ficar entre 1 e {DIAS_MAX}.")
     if formato not in FORMATOS:
         raise ErroRecap(f"Formato desconhecido: {formato}. Use: {', '.join(FORMATOS)}")
 
+    tempos: dict[str, float] = {}
+    inicio = time.perf_counter()
     estados = coletar_estado(raiz or raiz_padrao(), dias, git)
     if not any(e.tem_git for e in estados):
         raise ErroRecap("Nenhum repositório git encontrado na pasta de projetos.")
     resumo = resumo_para_prompt(estados, dias)
+    tempos["coleta"] = round(time.perf_counter() - inicio, 1)
 
     equipe = montar_equipe_recap(resumo, llm or main.criar_llm(), formato, minutos)
+    nomes_etapas = list(ETAPAS_RECAP[: 3 if formato == "roteiro" else 2])
+    marca = [time.perf_counter()]
+
+    def _fim_de_tarefa(_saida_tarefa) -> None:
+        agora = time.perf_counter()
+        indice = len(tempos) - 1  # a coleta já está em `tempos`
+        nome = nomes_etapas[indice] if indice < len(nomes_etapas) else f"tarefa {indice + 1}"
+        tempos[nome] = round(agora - marca[0], 1)
+        marca[0] = agora
+
+    try:
+        equipe.task_callback = _fim_de_tarefa
+    except (AttributeError, ValueError, TypeError):
+        pass  # equipe falsa dos testes, ou versão do CrewAI sem o campo
     saida = equipe.kickoff()
     bruto = main.limpar_saida(getattr(saida, "raw", None) or str(saida))
 
@@ -411,7 +436,13 @@ def gerar_recap(
         "resumo": resumo,
         "com_movimento": [e.nome for e in estados if e.mexido],
         "parados": [e.nome for e in estados if e.parado],
+        "tempos": tempos,
     }
+    etapas = relatorio_de_etapas(saida, nomes_etapas, tempos, resumo)
+    if etapas:
+        arquivo_etapas = pasta / f"recap_{carimbo}_etapas.md"
+        arquivo_etapas.write_text(etapas, encoding="utf-8")
+        resultado["arquivo_etapas"] = str(arquivo_etapas)
     if formato == "roteiro":
         # O parser do Estúdio é a garantia de formato (o 7B desobedece às
         # vezes): o que se salva é exatamente o que o /podcast vai narrar.
@@ -425,6 +456,36 @@ def gerar_recap(
     arquivo.write_text(conteudo + "\n", encoding="utf-8")
     resultado.update(conteudo=conteudo, arquivo=str(arquivo))
     return resultado
+
+
+ETAPAS_RECAP = ("Revisor", "Crítico", "Roteirista")
+
+
+def relatorio_de_etapas(saida, nomes: list[str], tempos: dict[str, float], resumo: str) -> str:
+    """Markdown com o tempo de cada etapa, a saída de cada agente e os dados
+    da semana — para comparar o Revisor com o Crítico contra os commits.
+    Vazio se a crew não devolveu as saídas por tarefa."""
+    try:
+        tarefas = list(getattr(saida, "tasks_output", None) or [])
+    except Exception:
+        tarefas = []
+    if not tarefas and len(tempos) <= 1:
+        return ""
+    linhas = ["# Revisão semanal: etapas", "", "## Tempo de cada etapa", ""]
+    linhas += [f"- {nome}: {segundos:.1f} s" for nome, segundos in tempos.items()]
+    linhas.append(f"- total: {sum(tempos.values()):.1f} s")
+    for indice, tarefa in enumerate(tarefas):
+        nome = nomes[indice] if indice < len(nomes) else f"tarefa {indice + 1}"
+        texto = main.limpar_saida(getattr(tarefa, "raw", "") or "")
+        linhas += ["", f"## Saída do {nome}", "", texto or "(vazia)"]
+    linhas += [
+        "", "## Dados da semana (o que o Crítico recebeu)", "", "```", resumo, "```",
+        "", "## Para conferir", "",
+        "- Algum projeto aparece com progresso no Revisor que NÃO está nos dados acima?",
+        "- O Crítico cortou isso? Algum corte foi indevido?",
+        "- Nome de projeto trocado ou inventado sobreviveu?", "",
+    ]
+    return "\n".join(linhas)
 
 
 # ---------------------------------------------------------------------------
@@ -455,6 +516,10 @@ def main_cli(argv: list[str] | None = None) -> int:
         if problema:
             print(f"[Recap] ERRO: {problema}")
             return 1
+        medicao = gpu.verificar_gpu(main.OLLAMA_URL, main.MODELO_OLLAMA)
+        print(f"[Recap] {medicao.mensagem}")
+        if not medicao.ok:
+            return 1
         res = gerar_recap(
             args.dias,
             "roteiro" if args.roteiro else "relatorio",
@@ -466,8 +531,15 @@ def main_cli(argv: list[str] | None = None) -> int:
         return 1
 
     print(f"\n[Recap] Concluído! Arquivo salvo em: {res['arquivo']}")
+    tempos = res.get("tempos") or {}
+    if tempos:
+        print("[Recap] Tempo por etapa: "
+              + " | ".join(f"{nome} {seg:.0f}s" for nome, seg in tempos.items()))
+    if res.get("arquivo_etapas"):
+        print(f"[Recap] Saída de cada agente (Revisor x Crítico): {res['arquivo_etapas']}")
     if args.roteiro:
-        print(f"[Recap] Para narrar: python podcast.py \"{res['arquivo']}\" --motor piper")
+        print(f"[Recap] Para narrar: python podcast.py \"{res['arquivo']}\" --motor piper "
+              f"--titulo \"Revisão semanal\" --album \"Revisão semanal\" --player")
     return 0
 
 

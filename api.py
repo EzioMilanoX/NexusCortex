@@ -28,6 +28,7 @@ LAN) entrega esse terminal a qualquer um na rede e o servidor avisa no boot.
 Endpoints:
   POST /agencia                 {"tema": "...", "webhook_url": "http://... (opcional)"}
   GET  /status/{job_id}         situação e resultado do job (agência OU podcast)
+  GET  /jobs/historico          últimos jobs (SQLite) e quanto cada tipo leva
   POST /podcast                 {"tema": ...} ou {"roteiro": ...} -> episódio
   GET  /podcast/vozes           catálogo pt-BR e quais vozes já estão em disco
   GET  /podcast/{job_id}/audio  o episódio pronto (MP3, ou WAV se faltar FFmpeg)
@@ -46,6 +47,7 @@ import ipaddress
 import json
 import os
 import shutil
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -60,13 +62,19 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
+import citacoes
 import critica
+import gpu
 import podcast as estudio
 import recap
+import storage
 from main import (
+    MODELO_OLLAMA,
+    OLLAMA_URL,
     OUTPUT_DIR,
     TEMA_PADRAO,
     classificar_saida,
+    conferir_entrega,
     conteudo_para_exibicao,
     criar_llm,
     diagnostico_ollama,
@@ -80,10 +88,45 @@ app = FastAPI(title="API Cortexus")
 
 # Registro de jobs em memória: suficiente para um servidor local de usuário
 # único. Se o servidor reiniciar (ou o reload disparar), os jobs em andamento
-# se perdem — por isso o reload_excludes lá no __main__.
+# se perdem — por isso o reload_excludes lá no __main__. O HISTÓRICO, porém,
+# fica no SQLite (storage.py): cada troca de etapa é gravada, o /status acha
+# um job antigo depois do reinício e o que estava rodando vira "interrompido".
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
 _MAX_JOBS_GUARDADOS = 100
+
+_banco_jobs: storage.BancoJobs | None = None
+_banco_lock = threading.Lock()
+# Campos de arquivo que o job vai preenchendo; o primeiro presente vira o
+# "arquivo" da etapa no banco.
+_CAMPOS_ARQUIVO = (
+    "arquivo_salvo", "arquivo_mp3", "arquivo_wav", "arquivo_roteiro",
+    "arquivo_roteiro_bruto",
+)
+
+
+def _banco() -> storage.BancoJobs | None:
+    """Abre o banco na primeira vez (é aí que os jobs órfãos viram
+    'interrompido'). Banco com problema não derruba a API: só não grava."""
+    global _banco_jobs
+    with _banco_lock:
+        if _banco_jobs is None:
+            try:
+                _banco_jobs = storage.BancoJobs()
+            except (sqlite3.Error, OSError) as erro:
+                print(f"[Cortexus] Histórico de jobs desligado: {erro}", flush=True)
+                return None
+        return _banco_jobs
+
+
+def _gravar(funcao: str, *args, **kwargs) -> None:
+    banco = _banco()
+    if banco is None:
+        return
+    try:
+        getattr(banco, funcao)(*args, **kwargs)
+    except sqlite3.Error as erro:
+        print(f"[Cortexus] Falha ao gravar o histórico ({funcao}): {erro}", flush=True)
 
 
 class PedidoAgencia(BaseModel):
@@ -120,6 +163,10 @@ class PedidoPodcast(BaseModel):
     contexto_extra: str = ""
     usar_memoria: bool = False
     webhook_url: str | None = None
+    album: str | None = None        # tag ID3 de álbum (padrão "Cortexus")
+    # Copia o MP3 para a pasta que o player lê. A pasta é a do SERVIDOR
+    # (NCX_PASTA_PLAYER): o cliente só liga ou desliga, nunca manda caminho.
+    enviar_ao_player: bool = False
 
 
 class NexusAssist(BaseModel):
@@ -132,8 +179,38 @@ class NexusAssist(BaseModel):
 
 def _atualizar_job(job_id: str, **campos) -> None:
     with _jobs_lock:
-        if job_id in _jobs:
-            _jobs[job_id].update(campos)
+        if job_id not in _jobs:
+            return
+        job = _jobs[job_id]
+        antes = (job.get("status"), job.get("etapa") or "")
+        job.update(campos)
+        depois = (job.get("status"), job.get("etapa") or "")
+
+    arquivo = next((campos[c] for c in _CAMPOS_ARQUIVO if campos.get(c)), None)
+    if depois != antes:
+        status, etapa = depois
+        _gravar(
+            "trocar_etapa",
+            job_id,
+            f"{status}: {etapa}" if etapa else status,
+            status=status,
+            arquivo=arquivo,
+            detalhe=campos.get("detalhe"),
+        )
+    elif arquivo:
+        _gravar("anotar", job_id, arquivo=arquivo)
+    if campos.get("tok_s") is not None:
+        _gravar("anotar", job_id, tok_s=campos["tok_s"])
+
+
+def _conferir_gpu(job_id: str) -> None:
+    """Alarme de GPU lenta (gpu.py): mede antes de gastar minutos. Lento
+    mesmo depois de recarregar o modelo -> o job falha com a explicação."""
+    _atualizar_job(job_id, status="medindo_gpu")
+    medicao = gpu.verificar_gpu(OLLAMA_URL, MODELO_OLLAMA)
+    _atualizar_job(job_id, tok_s=medicao.tok_s, gpu=medicao.mensagem)
+    if not medicao.ok:
+        raise RuntimeError(medicao.mensagem)
 
 
 def _disparar_webhook(url: str, payload: dict) -> str | None:
@@ -167,6 +244,7 @@ def _gerar_resultado(
     usar_memoria: bool = False,
     contexto_extra: str = "",
     usar_gerente: bool = False,
+    conferir: bool = True,
 ) -> dict:
     """Executa a agência completa e devolve um dict com DUAS versões do texto:
 
@@ -179,7 +257,11 @@ def _gerar_resultado(
     Também devolve arquivo/tipo/linguagem. Fonte única usada pelo job
     assíncrono e pelo endpoint OpenAI-compatível. escolher_saida recupera o
     código caso o Revisor o tenha apagado (Bug 1). contexto_extra é o texto
-    de arquivo(s) anexado(s) no painel, injetado no prompt do Pesquisador."""
+    de arquivo(s) anexado(s) no painel, injetado no prompt do Pesquisador.
+
+    `conferir` liga o passo fixo do main.conferir_entrega (código .py testado,
+    citações [Sn] conferidas). A pauta do podcast passa False: ela é
+    reparseada em blocos e a seção "Fontes" viraria um bloco a mais."""
     llm = criar_llm()  # mesma config/fix de tool-calling do main.py
     equipe = montar_equipe(
         tema,
@@ -188,7 +270,11 @@ def _gerar_resultado(
         contexto_extra=contexto_extra,
         usar_gerente=usar_gerente,
     )
+    marco = citacoes.REGISTRO.marco()
     bruto = escolher_saida(equipe.kickoff(), tema)
+    conferencia: dict = {}
+    if conferir:
+        bruto, conferencia = conferir_entrega(bruto, tema, marco_fontes=marco, llm=llm)
     arquivo = salvar_relatorio(bruto, tema)  # arquivo cru (salvar_relatorio limpa)
     tipo, linguagem = classificar_saida(str(arquivo))
     return {
@@ -197,6 +283,7 @@ def _gerar_resultado(
         "arquivo": str(arquivo),
         "tipo": tipo,
         "linguagem": linguagem,
+        "conferencia": conferencia,
     }
 
 
@@ -210,8 +297,9 @@ def _rodar_agencia(
 ) -> None:
     """Roda em background (threadpool do Starlette): a resposta HTTP já foi
     enviada quando isto começa, então demorar minutos aqui não trava nada."""
-    _atualizar_job(job_id, status="executando")
     try:
+        _conferir_gpu(job_id)
+        _atualizar_job(job_id, status="executando")
         res = _gerar_resultado(tema, usar_memoria, contexto_extra, usar_gerente)
         campos = {
             "arquivo_salvo": res["arquivo"],
@@ -219,6 +307,7 @@ def _rodar_agencia(
             "conteudo_limpo": res["conteudo_limpo"],  # cru (p/ o download)
             "tipo": res["tipo"],
             "linguagem": res["linguagem"],
+            "conferencia": res.get("conferencia") or {},
         }
         _atualizar_job(
             job_id,
@@ -277,6 +366,10 @@ def _registrar_job(tema: str, **extras) -> str:
             "criado_em": datetime.now().isoformat(timespec="seconds"),
             **extras,
         }
+        novo = dict(_jobs[job_id])
+    _gravar(
+        "novo_job", job_id, novo.get("tipo") or "agencia", novo["tema"], novo["criado_em"]
+    )
     return job_id
 
 
@@ -326,8 +419,24 @@ def status_job(job_id: str):
         job = _jobs.get(job_id)
         job = dict(job) if job else None
     if job is None:
+        # Fora da memória (API reiniciada ou job podado): o histórico tem.
+        banco = _banco()
+        job = banco.job(job_id) if banco is not None else None
+    if job is None:
         raise HTTPException(status_code=404, detail="job_id desconhecido")
     return job
+
+
+@app.get("/jobs/historico")
+def historico_jobs(limite: int = 20):
+    """Últimos jobs gravados no SQLite e, por tipo, quanto um job leva de
+    verdade (média, mínimo, máximo) e o tok/s médio medido antes dele."""
+    if not 1 <= limite <= 500:
+        raise HTTPException(status_code=400, detail="limite deve ficar entre 1 e 500.")
+    banco = _banco()
+    if banco is None:
+        raise HTTPException(status_code=503, detail="Histórico de jobs indisponível.")
+    return {"jobs": banco.historico(limite), "estatisticas": banco.estatisticas()}
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +490,7 @@ def _rodar_podcast(job_id: str, pedido: PedidoPodcast, trilha: Path | None) -> N
         if roteiro:
             _atualizar_job(job_id, status="sintetizando", origem_roteiro="colado")
         else:
+            _conferir_gpu(job_id)
             _atualizar_job(job_id, origem_roteiro="crew")
             escrever = (
                 _escrever_em_passe_unico
@@ -403,6 +513,8 @@ def _rodar_podcast(job_id: str, pedido: PedidoPodcast, trilha: Path | None) -> N
             motor=pedido.motor,
             apresentadores=apresentadores,
             trilha=trilha,
+            album=pedido.album,
+            pasta_player=estudio.pasta_player_padrao() if pedido.enviar_ao_player else None,
         )
         campos = {
             "arquivo_wav": resultado["arquivo_wav"],
@@ -413,6 +525,9 @@ def _rodar_podcast(job_id: str, pedido: PedidoPodcast, trilha: Path | None) -> N
             "falas": resultado["falas"],
             "motor": resultado["motor"],
             "aviso_mp3": resultado["aviso_mp3"],
+            "arquivo_no_player": resultado["arquivo_no_player"],
+            "aviso_player": resultado["aviso_player"],
+            "termos_sem_pronuncia": resultado["termos_sem_pronuncia"],
             "audio_em": f"/podcast/{job_id}/audio",
         }
         _atualizar_job(
@@ -478,6 +593,14 @@ def criar_podcast(pedido: PedidoPodcast, tarefas: BackgroundTasks):
     trilha = (
         _caminho_de_projeto(pedido.trilha, (".wav",)) if pedido.trilha else None
     )
+    if pedido.enviar_ao_player:
+        pasta_player = estudio.pasta_player_padrao()
+        if pasta_player is None or not pasta_player.is_dir():
+            raise HTTPException(
+                status_code=400,
+                detail="enviar_ao_player pede NCX_PASTA_PLAYER apontando para uma "
+                "pasta existente no servidor.",
+            )
 
     job_id = _registrar_job(
         pedido.tema or (pedido.titulo or "roteiro colado"), tipo="podcast"
@@ -511,6 +634,7 @@ def _escrever_em_blocos(job_id: str, pedido: PedidoPodcast, apresentadores) -> d
         ),
         usar_memoria=pedido.usar_memoria,
         contexto_extra=pedido.contexto_extra,
+        conferir=False,
     )
     pauta_bruta = res["conteudo_limpo"]
     blocos = estudio.dividir_pauta(pauta_bruta, total)
@@ -569,6 +693,7 @@ def _escrever_em_passe_unico(job_id: str, pedido: PedidoPodcast, apresentadores)
         ),
         usar_memoria=pedido.usar_memoria,
         contexto_extra=pedido.contexto_extra,
+        conferir=False,
     )
     bruto = res["conteudo_limpo"]
     return {
@@ -582,8 +707,9 @@ def _escrever_em_passe_unico(job_id: str, pedido: PedidoPodcast, apresentadores)
 
 def _rodar_roteiro(job_id: str, pedido: PedidoPodcast) -> None:
     """Só a etapa 1: a equipe escreve o roteiro e para por aí."""
-    _atualizar_job(job_id, status="escrevendo_roteiro")
     try:
+        _conferir_gpu(job_id)
+        _atualizar_job(job_id, status="escrevendo_roteiro")
         apresentadores = estudio.montar_apresentadores(pedido.vozes)
         escrever = (
             _escrever_em_passe_unico
@@ -958,8 +1084,9 @@ def _rodar_especialista(job_id: str, webhook_url: str | None, gerar) -> None:
     Compartilhado por /recap e /critica: os dois devolvem um dict com
     `conteudo` e `arquivo`; o resto dos campos (parados, roteiro...) vai junto.
     """
-    _atualizar_job(job_id, status="executando")
     try:
+        _conferir_gpu(job_id)
+        _atualizar_job(job_id, status="executando")
         res = dict(gerar())
         campos = {"arquivo_salvo": res.pop("arquivo"), **res}
         _atualizar_job(

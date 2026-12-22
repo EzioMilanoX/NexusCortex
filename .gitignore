@@ -22,6 +22,9 @@ output/podcast/
 output/recap/
 output/critica/
 
+# Histórico de jobs da API (storage.py) — SQLite em WAL (+ -wal e -shm).
+output/jobs.sqlite3*
+
 # Vozes do Piper (~63 MB cada .onnx). São baixadas sob demanda com
 # 'python -m piper.download_voices' — ver README.
 vozes/

@@ -131,6 +131,12 @@ NexusCortex(NCX)/
 ├── especialistas.py   # papéis novos: Revisor de Projetos, Crítico, Roteirista
 ├── recap.py           # revisão semanal (git + PROJECTS.md -> relatório/roteiro)
 ├── critica.py         # Crítico de Texto sobre um arquivo/texto pronto
+├── pronuncia.py       # dicionário de pronúncia aplicado antes da síntese
+├── pronuncia.json     # siglas e termos -> como a voz deve ler (editável)
+├── gpu.py             # alarme de GPU lenta (tok/s medido antes do job)
+├── storage.py         # histórico de jobs em SQLite (output/jobs.sqlite3)
+├── citacoes.py        # IDs curtos de fonte ([S1]) e a conferência deles
+├── conferir_codigo.py # .py gerado: py_compile + ruff + execução + 1 correção
 ├── ruff.toml          # lint (E4/E7/E9/F, mesmo padrão da OuroborosEngine)
 ├── ui.py              # painel visual em Streamlit (conversa com a api.py)
 ├── web/estudio.html   # painel do Estúdio de Podcast (servido em /estudio)
@@ -289,6 +295,51 @@ python critica.py roteiro.txt --referencia pauta.md   # confere os fatos
   API **não aceita caminho do cliente**: sem autenticação, `git log` de
   pasta arbitrária seria vazamento.
 - O palpite de próximo passo é só texto; nada escreve no PROJECTS.md.
+- **Tempo de cada etapa:** o `recap.py` mede a coleta e cada agente
+  (Revisor, Crítico, Roteirista) e grava `recap_<data>_etapas.md` ao lado da
+  saída, com o texto de CADA agente e os dados da semana — é onde se confere,
+  contra os commits, se o Crítico cortou o progresso inventado pelo Revisor.
+
+**A revisão da semana narrada, do git ao player:**
+```bash
+python recap.py --roteiro             # Ollama: roteiro + tempos + _etapas.md
+python podcast.py output/recap/recap_roteiro_<data>.txt --motor piper \
+    --titulo "Revisão semanal" --album "Revisão semanal" --player
+```
+`--player` copia o MP3 (com capa e tags ID3: álbum, data no título) para
+`<pasta>/Revisão semanal/`, onde `<pasta>` é `NCX_PASTA_PLAYER` — aponte
+para a pasta da biblioteca que o player já lê (a de downloads do Youtify,
+que sincroniza com o celular). Pela API: `"enviar_ao_player": true` no
+`POST /podcast` (a pasta é sempre a do servidor, nunca do cliente).
+
+**Antes de cada job, a GPU é medida** (`gpu.py`): 20 tokens de teste, tok/s
+contado só na geração. Abaixo de `NCX_TOK_S_MIN` (padrão 10, um chute), o
+modelo é descarregado e recarregado e medido de novo; se continuar lento, o
+job não começa e a mensagem diz o tok/s e o estado de energia da placa.
+`NCX_ALARME_GPU=0` desliga.
+
+**Histórico de jobs:** toda troca de etapa vai para `output/jobs.sqlite3`
+(SQLite em WAL; `NCX_BANCO_JOBS` troca o caminho). Reiniciar a API não perde
+o `/status` de um job antigo, o que estava rodando numa queda vira
+`interrompido`, e `GET /jobs/historico` mostra quanto cada tipo de job leva
+de verdade (média, mínimo, máximo e o tok/s medido antes).
+
+**Conferências depois do Revisor** (`main.conferir_entrega`, também na API):
+- **Citações:** a busca e a leitura de página entregam cada fonte com um ID
+  curto (`[S1]`, ~3 tokens contra 15–25 de uma URL) e o texto cita o ID.
+  Todo ID citado precisa existir entre as fontes que o job leu; ID inventado
+  ganha a marca `[S9 — fonte inexistente]`, e uma seção "Fontes" com as URLs
+  é montada pelo código. Com `NCX_CONFERIR_LASTRO=1`, a frase também é
+  comparada ao trecho citado pelo `nomic-embed-text` e, abaixo do limiar
+  (0,55, um chute até existir o banco de avaliação), ganha `[sem lastro em
+  Sn]`. Marca, nunca apaga.
+- **Código Python:** `py_compile`, `ruff check` (só regras de bug: E9, F63,
+  F7, F82) e, se tiver `if __name__ == "__main__"`, execução com 15 s de
+  limite numa pasta temporária. Se falhar, UM passe de correção com o erro
+  no prompt; fica a versão com menos problemas. Estourar o tempo não é erro
+  (servidor, laço). `NCX_RODAR_CODIGO=0` desliga a execução. O ruff precisa
+  estar no venv (`pip install -r requirements.txt`) ou no PATH; sem ele o
+  passo é pulado e anotado.
 
 ### Atalho de um clique (o jeito mais fácil)
 
@@ -417,6 +468,14 @@ python podcast.py roteiro.txt --motor tom      # demonstração, sem baixar voz
 | `GET /podcast/{job_id}/audio` | o MP3 (ou WAV) pronto |
 | `GET /podcast/vozes` | catálogo pt-BR e quais estão em disco |
 | `GET /podcast/ambiente` | diagnóstico de Ollama e FFmpeg |
+
+> **Pronúncia:** antes da síntese, cada fala passa pelo `pronuncia.json`
+> (siglas como "SQL" e "API", termos como "commit" e "deploy", versões como
+> "v0.11.0" por extenso e `snake_case`/`CamelCase` quebrados, sempre com
+> limite de palavra). O roteiro salvo fica com o texto original. O job (e o
+> `python podcast.py`) lista os termos do roteiro que ainda não estão no
+> dicionário; `python pronuncia.py roteiro.txt` faz o mesmo sem sintetizar, e
+> `--aplicar` mostra o texto como a voz vai ler.
 
 > **Trilha de fundo:** passe o caminho de um `.wav` **dentro da pasta do
 > projeto**. Caminhos fora dela são recusados de propósito — a API não tem

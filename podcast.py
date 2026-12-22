@@ -50,23 +50,30 @@ Uso direto pelo terminal (funciona HOJE, sem Ollama e sem baixar voz):
 
     python podcast.py roteiro.txt --motor tom
     python podcast.py roteiro.txt --motor piper --trilha trilha.wav
+    python podcast.py roteiro.txt --motor piper --album "Revisão semanal" --player
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import time
 import unicodedata
 import wave
+import zlib
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+
+import pronuncia
 
 # ---------------------------------------------------------------------------
 # CAMINHOS E CONSTANTES
@@ -1224,8 +1231,44 @@ def montar_programa(
     }
 
 
+def comando_mp3(
+    binario: str,
+    wav: Path,
+    destino: Path,
+    *,
+    bitrate: str = "192k",
+    tags: dict[str, str] | None = None,
+    capa: Path | None = None,
+) -> list[str]:
+    """Monta a linha do FFmpeg: WAV -> MP3 mono, com tags ID3v2.3 e capa.
+
+    ID3v2.3 (e não a 2.4, o padrão do FFmpeg) porque é a versão que todo
+    player lê, inclusive o leitor de tags do Android. A capa entra como
+    imagem anexada (APIC "Cover (front)"), que o player mostra no lugar
+    da capa do álbum.
+    """
+    argv = [binario, "-y", "-loglevel", "error", "-i", str(wav)]
+    if capa is not None:
+        argv += ["-i", str(capa), "-map", "0:a", "-map", "1:v", "-c:v", "png",
+                 "-metadata:s:v", "title=Album cover",
+                 "-metadata:s:v", "comment=Cover (front)"]
+    argv += ["-codec:a", "libmp3lame", "-b:a", bitrate, "-ac", "1"]
+    if tags or capa is not None:
+        argv += ["-id3v2_version", "3"]
+    for chave, valor in (tags or {}).items():
+        if valor:
+            argv += ["-metadata", f"{chave}={valor}"]
+    argv.append(str(destino))
+    return argv
+
+
 def exportar_mp3(
-    wav: Path, destino: Path | None = None, *, bitrate: str = "192k"
+    wav: Path,
+    destino: Path | None = None,
+    *,
+    bitrate: str = "192k",
+    tags: dict[str, str] | None = None,
+    capa: Path | None = None,
 ) -> Path | None:
     """Converte para MP3 via FFmpeg, se ele existir no PATH.
 
@@ -1234,20 +1277,19 @@ def exportar_mp3(
     dependência de sistema opcional. Instalação, se quiser o MP3:
       Windows:  winget install Gyan.FFmpeg
       Mint:     sudo apt install ffmpeg
+    `tags` (title, album, artist, date, genre...) e `capa` (PNG) vão para o
+    ID3 do arquivo — é o que faz o episódio aparecer certo no player.
     """
     binario = shutil.which("ffmpeg")
     if not binario:
         return None
     wav = Path(wav)
     destino = Path(destino) if destino else wav.with_suffix(".mp3")
+    if capa is not None and not Path(capa).is_file():
+        capa = None
     try:
         resultado = subprocess.run(
-            [
-                binario, "-y", "-loglevel", "error",
-                "-i", str(wav),
-                "-codec:a", "libmp3lame", "-b:a", bitrate, "-ac", "1",
-                str(destino),
-            ],
+            comando_mp3(binario, wav, destino, bitrate=bitrate, tags=tags, capa=capa),
             capture_output=True,
             text=True,
             timeout=600,
@@ -1257,6 +1299,118 @@ def exportar_mp3(
     except (OSError, subprocess.SubprocessError):
         return None
     return destino if resultado.returncode == 0 and destino.exists() else None
+
+
+# ---------------------------------------------------------------------------
+# CAPA E PLAYER — o episódio chega ao celular sem passo manual
+# ---------------------------------------------------------------------------
+# O player de música lê uma pasta (a biblioteca que o Youtify sincroniza com o
+# celular). Copiar o MP3 para lá, já com tags e capa, é o que falta para o
+# episódio "aparecer" sozinho. A pasta é da máquina, não do projeto: vem de
+# NCX_PASTA_PLAYER (ou --player), nunca de um caminho fixo no código, e a API
+# não aceita essa pasta vinda do cliente.
+ALBUM_PADRAO = "Cortexus"
+ARTISTA_PADRAO = "Cortexus"
+LADO_CAPA = 600
+
+
+def pasta_player_padrao() -> Path | None:
+    """A pasta que o player lê (env NCX_PASTA_PLAYER), ou None."""
+    bruto = os.environ.get("NCX_PASTA_PLAYER", "").strip()
+    return Path(bruto) if bruto else None
+
+
+def _png(caminho: Path, rgb: np.ndarray) -> Path:
+    """Grava um PNG RGB 8 bits só com a stdlib (zlib + struct)."""
+    altura, largura, _ = rgb.shape
+    linhas = np.zeros((altura, 1 + largura * 3), dtype=np.uint8)  # filtro 0
+    linhas[:, 1:] = rgb.reshape(altura, largura * 3)
+
+    def bloco(tipo: bytes, dados: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(dados)) + tipo + dados
+            + struct.pack(">I", zlib.crc32(tipo + dados) & 0xFFFFFFFF)
+        )
+
+    cabecalho = struct.pack(">IIBBBBB", largura, altura, 8, 2, 0, 0, 0)
+    caminho = Path(caminho)
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    caminho.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + bloco(b"IHDR", cabecalho)
+        + bloco(b"IDAT", zlib.compress(linhas.tobytes(), 9))
+        + bloco(b"IEND", b"")
+    )
+    return caminho
+
+
+def gerar_capa(destino: Path, semente: str = "", lado: int = LADO_CAPA) -> Path:
+    """Capa quadrada desenhada em numpy: degradê e uma "onda" de barras.
+
+    Sem texto de propósito (desenhar fonte pediria Pillow como dependência);
+    o título já está nas tags. A `semente` (o título) varia a onda, então
+    episódios diferentes não têm a mesma capa.
+    """
+    eixo = np.linspace(0.0, 1.0, lado, dtype=np.float32)
+    diagonal = (eixo[None, :] + eixo[:, None]) / 2.0
+    inicio = np.array([24, 32, 64], dtype=np.float32)   # azul-noite
+    fim = np.array([96, 40, 120], dtype=np.float32)     # roxo
+    rgb = inicio + (fim - inicio) * diagonal[..., None]
+
+    rng = np.random.default_rng(zlib.crc32(semente.encode("utf-8")))
+    barras = 24
+    largura_barra = lado // (barras * 2)
+    margem = (lado - barras * 2 * largura_barra) // 2
+    alturas = 0.15 + 0.55 * rng.random(barras) * np.hanning(barras + 2)[1:-1]
+    meio = lado // 2
+    for i, h in enumerate(alturas):
+        x0 = margem + i * 2 * largura_barra
+        meia = int(h * lado / 2)
+        rgb[meio - meia : meio + meia, x0 : x0 + largura_barra] = (240, 200, 90)  # âmbar
+    return _png(destino, np.clip(rgb, 0, 255).astype(np.uint8))
+
+
+def tags_do_episodio(
+    titulo: str | None, album: str | None = None, quando: datetime | None = None
+) -> dict[str, str]:
+    """Tags ID3: a data entra no título para o episódio da semana não se
+    confundir com o da semana anterior na lista do player."""
+    quando = quando or datetime.now()
+    data = quando.strftime("%Y-%m-%d")
+    base = (titulo or "Episódio Cortexus").strip()
+    return {
+        "title": base if data in base else f"{base} {data}",
+        "album": (album or ALBUM_PADRAO).strip(),
+        "artist": ARTISTA_PADRAO,
+        "album_artist": ARTISTA_PADRAO,
+        "genre": "Podcast",
+        "date": data,
+    }
+
+
+def _nome_de_arquivo(texto: str) -> str:
+    """Nome legível e seguro nos dois SOs (mantém acentos e espaços)."""
+    limpo = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", texto).strip(" .")
+    return limpo[:120] or "episodio"
+
+
+def enviar_para_player(mp3: Path, pasta_player: Path, *, album: str, titulo: str) -> Path:
+    """Copia o MP3 para `<pasta do player>/<álbum>/<título>.mp3`.
+
+    Mesmo título no mesmo dia sobrescreve (rodar de novo não duplica o
+    episódio no celular). A pasta do player precisa existir: criar a raiz da
+    biblioteca por engano numa letra de drive errada esconderia o problema.
+    """
+    pasta_player = Path(pasta_player)
+    if not pasta_player.is_dir():
+        raise ErroPodcast(
+            f"A pasta do player não existe: {pasta_player}. Confira o "
+            "NCX_PASTA_PLAYER (ou o --player)."
+        )
+    destino = pasta_player / _nome_de_arquivo(album) / f"{_nome_de_arquivo(titulo)}.mp3"
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(mp3, destino)
+    return destino
 
 
 # ---------------------------------------------------------------------------
@@ -1282,6 +1436,9 @@ def gerar_podcast(
     trilha: Path | None = None,
     destino: Path | None = None,
     manter_falas: bool = False,
+    album: str | None = None,
+    pasta_player: Path | None = None,
+    dicionario: pronuncia.Dicionario | None = None,
     **opcoes_estudio,
 ) -> dict:
     """Roteiro cru -> episódio pronto. É o ponto de entrada do estúdio.
@@ -1292,6 +1449,11 @@ def gerar_podcast(
 
     Devolve um dicionário com os caminhos gerados, as falas e a duração —
     tudo serializável em JSON, para a API repassar direto ao estúdio HTML.
+
+    Antes da síntese, cada fala passa pelo dicionário de pronúncia
+    (`pronuncia.aplicar`); o roteiro.json guarda o texto ORIGINAL. O MP3 sai
+    com tags ID3 e capa; com `pasta_player`, uma cópia vai para
+    `<pasta>/<álbum>/` (ver `enviar_para_player`).
     """
     falas = parse_roteiro(roteiro)
     if not falas:
@@ -1310,10 +1472,11 @@ def gerar_podcast(
     pasta_falas = pasta / "falas"
     pasta_falas.mkdir(parents=True, exist_ok=True)
 
+    dic = dicionario if dicionario is not None else pronuncia.dicionario_padrao()
     segmentos: list[Path] = []
     for indice, (fala, apresentador) in enumerate(dupla, start=1):
         arquivo = pasta_falas / f"{indice:03d}_{apresentador.nome}.wav"
-        motor_tts.sintetizar(fala.texto, apresentador, arquivo)
+        motor_tts.sintetizar(pronuncia.aplicar(fala.texto, dic), apresentador, arquivo)
         segmentos.append(arquivo)
 
     programa = montar_programa(
@@ -1327,7 +1490,18 @@ def gerar_podcast(
     roteiro_json = pasta / "roteiro.json"
     roteiro_json.write_text(roteiro_para_json(falas), encoding="utf-8")
 
-    mp3 = exportar_mp3(programa["arquivo"])
+    tags = tags_do_episodio(titulo, album)
+    capa = gerar_capa(pasta / "capa.png", tags["title"])
+    mp3 = exportar_mp3(programa["arquivo"], tags=tags, capa=capa)
+    no_player = None
+    aviso_player = None
+    if pasta_player is not None:
+        if mp3 is None:
+            aviso_player = "Sem MP3 (FFmpeg ausente): nada foi copiado para o player."
+        else:
+            no_player = enviar_para_player(
+                mp3, pasta_player, album=tags["album"], titulo=tags["title"]
+            )
 
     if not manter_falas:
         for arquivo in segmentos:
@@ -1349,6 +1523,14 @@ def gerar_podcast(
         "total_falas": len(dupla),
         # Aviso, não erro: sem FFmpeg o episódio existe em WAV do mesmo jeito.
         "aviso_mp3": None if mp3 else "FFmpeg não encontrado — episódio só em WAV.",
+        "arquivo_capa": str(capa),
+        "tags": tags,
+        "arquivo_no_player": str(no_player) if no_player else None,
+        "aviso_player": aviso_player,
+        # Lista para conferir de ouvido e completar o pronuncia.json.
+        "termos_sem_pronuncia": pronuncia.termos_desconhecidos(
+            (f.texto for f, _ in dupla), dic
+        ),
     }
 
 
@@ -1363,6 +1545,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trilha", default=None, help="WAV de trilha de fundo")
     parser.add_argument("--manter-falas", action="store_true",
                         help="não apaga os .wav de cada fala")
+    parser.add_argument("--album", default=None,
+                        help=f"álbum nas tags do MP3 (padrão '{ALBUM_PADRAO}'); "
+                        "a revisão semanal usa 'Revisão semanal'")
+    parser.add_argument("--player", nargs="?", const="", default=None, metavar="PASTA",
+                        help="copia o MP3 para a pasta que o player lê "
+                        "(sem valor: usa NCX_PASTA_PLAYER)")
     args = parser.parse_args(argv)
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -1374,6 +1562,14 @@ def main(argv: list[str] | None = None) -> int:
         else Path(args.roteiro).read_text(encoding="utf-8")
     )
 
+    pasta_player = None
+    if args.player is not None:
+        pasta_player = Path(args.player) if args.player else pasta_player_padrao()
+        if pasta_player is None:
+            print("\n[X] --player sem pasta e NCX_PASTA_PLAYER vazio.\n")
+            return 1
+
+    inicio = time.perf_counter()
     try:
         resultado = gerar_podcast(
             bruto,
@@ -1381,14 +1577,25 @@ def main(argv: list[str] | None = None) -> int:
             motor=args.motor,
             trilha=Path(args.trilha) if args.trilha else None,
             manter_falas=args.manter_falas,
+            album=args.album,
+            pasta_player=pasta_player,
         )
     except ErroPodcast as erro:
         print(f"\n[X] {erro}\n")
         return 1
+    gasto = time.perf_counter() - inicio
 
-    print(f"\n[OK] {resultado['total_falas']} falas | {resultado['duracao']}s")
+    print(f"\n[OK] {resultado['total_falas']} falas | {resultado['duracao']}s "
+          f"de áudio | síntese e montagem em {gasto:.0f}s")
     print(f"     WAV: {resultado['arquivo_wav']}")
     print(f"     MP3: {resultado['arquivo_mp3'] or '(FFmpeg ausente)'}")
+    if resultado["arquivo_no_player"]:
+        print(f"     Player: {resultado['arquivo_no_player']}")
+    if resultado["aviso_player"]:
+        print(f"     [!] {resultado['aviso_player']}")
+    if resultado["termos_sem_pronuncia"]:
+        print("     Sem pronúncia no pronuncia.json: "
+              + ", ".join(resultado["termos_sem_pronuncia"]))
     return 0
 
 

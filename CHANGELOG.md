@@ -6,6 +6,30 @@ Estúdio de Podcast e a API só no loopback, 2026-11-19).
 
 ## Ainda sem versão
 
+### Rotina semanal e conferências por código (2026-12-15)
+
+- **Dicionário de pronúncia** (`pronuncia.json` + `pronuncia.py`): siglas,
+  termos ingleses, versões por extenso e identificadores quebrados antes da
+  síntese, com limite de palavra. O estúdio lista os termos do roteiro que
+  ainda faltam no dicionário (`termos_sem_pronuncia`).
+- **Episódio cai no player:** o MP3 sai com tags ID3v2.3 (título com a data,
+  álbum, gênero Podcast) e uma capa gerada; `podcast.py --album ... --player`
+  (ou `"enviar_ao_player": true` na API) copia para
+  `NCX_PASTA_PLAYER/<álbum>/`.
+- **Alarme de GPU lenta** (`gpu.py`): mede o tok/s antes de cada job
+  (CLI e API), recarrega o modelo uma vez e não começa se continuar lento.
+- **Jobs gravados em SQLite** (`storage.py`): histórico por etapa em
+  `output/jobs.sqlite3`; `/status` acha jobs antigos depois de reiniciar,
+  job em andamento numa queda vira `interrompido`, `GET /jobs/historico`.
+- **Citação com ID curto conferida** (`citacoes.py`): fontes como `[S1]`,
+  IDs inventados marcados, seção "Fontes" montada pelo código; conferência
+  por similaridade opcional (`NCX_CONFERIR_LASTRO=1`).
+- **Código gerado é testado por código** (`conferir_codigo.py`):
+  `py_compile`, ruff e execução com tempo limite, e um passe de correção.
+- **Revisão semanal:** tempo de cada etapa e `_etapas.md` com a saída de cada
+  agente, para conferir o Crítico contra os commits.
+- Testes: 346 → 432 (+1 pulado sem ruff no venv), todos sem rede e sem Ollama.
+
 ### Equipe ampliada: três especialistas novos
 
 - **Revisor de Projetos** — a revisão semanal dos projetos pessoais (conceito
