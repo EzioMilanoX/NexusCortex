@@ -31,15 +31,23 @@ o global (`python -m ruff`) serve.
   semanal + CLI. `critica.py` — equipe do Crítico + CLI.
 - `api.py` — FastAPI: jobs em memória (`_registrar_job`/`/status`), webhook,
   Estúdio de Podcast, fachada OpenAI, ponte Nexus, `/recap` e `/critica`.
+  Todo job entra pela `_agendar` na fila de um por vez (`fila.py`,
+  `GET /fila`; posição no `/status`). `recap.py` usa a fila da API quando
+  ela está no ar (`NCX_API`; `--local` roda aqui).
 - `podcast.py` — roteiro -> vozes (Piper) -> MP3 com tags/capa, cópia
-  opcional para a pasta do player. `pronuncia.py` + `pronuncia.json` —
+  opcional para a pasta do player. `## título` no roteiro marca um capítulo
+  (bloco da pauta; projeto no recap) e vai para o `notas.md` do episódio
+  (não para o MP3: o player usado hoje não mostra capítulos). `pronuncia.py` + `pronuncia.json` —
   dicionário aplicado antes da síntese. `ui.py` — painel Streamlit.
 - `gpu.py` — alarme de GPU lenta antes do job. `storage.py` — histórico de
   jobs em SQLite (a api grava nas trocas de status/etapa em `_atualizar_job`).
 - `citacoes.py` (IDs `[Sn]` das fontes) e `conferir_codigo.py` (.py gerado
   testado) — chamados por `main.conferir_entrega` depois do Revisor.
 - Testes: `tests/conftest.py` aponta o banco para uma pasta temporária e
-  desliga o alarme de GPU (`NCX_ALARME_GPU=0`) — nunca tocam o Ollama real.
+  desliga o alarme de GPU (`NCX_ALARME_GPU=0`) e põe `NCX_API` numa porta
+  fechada (o recap não acha a API real) — nunca tocam o Ollama real. Job
+  novo em teste: mocke a crew (`_gerar_resultado`, `critica.gerar_critica`,
+  `recap.gerar_recap`), senão ele roda no Ollama se estiver aberto.
 
 ## Convenções
 - **Passo essencial mora no código, não na obediência do modelo** (7B):

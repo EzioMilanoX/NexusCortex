@@ -276,6 +276,7 @@ const INTERVALO_POLLING = 2000;
 
 let jobAtual = null;      // id do job em andamento (evita dois em paralelo)
 let temporizador = null;  // handle do cronômetro
+let fontesDoRoteiro = []; // URLs da pauta: voltam no POST /podcast para o notas.md
 
 // --------------------------------------------------------------------------
 // Diagnóstico do ambiente e catálogo de vozes (disparados em paralelo: o
@@ -354,6 +355,10 @@ const ROTULOS = {
 // O job informa em que etapa está ("bloco 3 de 5"). Mostrar isso é o que
 // diferencia "está trabalhando" de "travou" num processo de vários minutos.
 function rotuloDoJob(job) {
+  // Fila de um job por vez: quem espera vê quantos estão na frente.
+  if (job.status === "na_fila" && job.na_frente) {
+    return `Na fila… ${job.na_frente} job(s) na frente`;
+  }
   const base = ROTULOS[job.status] || "Trabalhando…";
   return job.etapa ? `${base}  —  ${job.etapa}` : base;
 }
@@ -448,6 +453,7 @@ $("btn-roteiro").addEventListener("click", async () => {
     const d = await postar("/podcast/roteiro", corpoPedido());
     acompanhar(d.job_id, (job) => {
       $("roteiro").value = job.roteiro || "";
+      fontesDoRoteiro = job.fontes || [];
       atualizarMetricas();
       $("roteiro").focus();
     });
@@ -465,7 +471,7 @@ $("btn-audio").addEventListener("click", async () => {
   $("cartao-episodio").classList.add("oculto");
   mostrarEstado(ROTULOS.sintetizando);
   try {
-    const d = await postar("/podcast", { ...corpoPedido(), roteiro });
+    const d = await postar("/podcast", { ...corpoPedido(), roteiro, fontes: fontesDoRoteiro });
     acompanhar(d.job_id, mostrarEpisodio);
   } catch (e) {
     esconderEstado(); travar(false); mostrarErro(e.message);
@@ -474,6 +480,7 @@ $("btn-audio").addEventListener("click", async () => {
 
 $("btn-limpar").addEventListener("click", () => {
   $("roteiro").value = "";
+  fontesDoRoteiro = [];
   $("cartao-episodio").classList.add("oculto");
   limparErro();
   atualizarMetricas();
@@ -493,8 +500,10 @@ function mostrarEpisodio(job) {
   $("link-baixar").href = url;
 
   const min = Math.floor(job.duracao / 60), seg = Math.round(job.duracao % 60);
+  const blocos = (job.capitulos || []).length;
   $("metricas-episodio").textContent =
-    `${job.total_falas} falas · ${min}:${String(seg).padStart(2, "0")} · motor ${job.motor}`;
+    `${job.total_falas} falas · ${min}:${String(seg).padStart(2, "0")} · motor ${job.motor}` +
+    (blocos ? ` · ${blocos} blocos no notas.md` : "");
 
   const caminho = job.arquivo_mp3 || job.arquivo_wav || "";
   const link = $("link-pasta");

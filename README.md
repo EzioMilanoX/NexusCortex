@@ -127,6 +127,7 @@ MP3, tudo offline (`http://localhost:8000/estudio`).
 NexusCortex(NCX)/
 ├── main.py            # a agência: agentes, tarefas, ferramentas, orquestração
 ├── api.py             # API HTTP: /agencia (n8n), /podcast, /v1 OpenAI-compat
+├── fila.py            # fila de um job por vez (a GPU não é disputada)
 ├── podcast.py         # Estúdio de Podcast: roteiro -> vozes -> programa final
 ├── especialistas.py   # papéis novos: Revisor de Projetos, Crítico, Roteirista
 ├── recap.py           # revisão semanal (git + PROJECTS.md -> relatório/roteiro)
@@ -151,7 +152,7 @@ NexusCortex(NCX)/
 ├── tests/             # suíte pytest (hermética; `pytest` não exige Ollama)
 ├── vozes/             # modelos .onnx do Piper (ignorado pelo git, ~63 MB cada)
 ├── output/            # arquivos gerados (ignorado pelo git)
-│   └── podcast/       # episódios: programa.wav, programa.mp3, roteiro.json
+│   └── podcast/       # episódios: programa.wav, programa.mp3, roteiro.json, notas.md
 ├── .gitignore
 └── README.md
 ```
@@ -254,6 +255,10 @@ python api.py --reload           # idem, recarregando ao editar o código (dev)
   background e, ao terminar, dispara um POST no `webhook_url`.
 - `GET /status/{job_id}` acompanha por polling; quando `status` é
   `concluido`, traz `arquivo_salvo` e `conteudo`.
+- **Um job por vez:** todo job (`/agencia`, `/podcast`, `/podcast/roteiro`,
+  `/recap`, `/critica`) entra numa fila única (`fila.py`), na ordem de
+  chegada. Enquanto espera, o `/status` traz `posicao_fila` (1 = o próximo)
+  e `na_frente`; `GET /fila` mostra o que roda e o que espera.
 - **Host, porta e reload** são configuráveis — argumento de linha de
   comando vence variável de ambiente, que vence o padrão:
 
@@ -278,6 +283,7 @@ Especialistas (revisão semanal e crítica de texto):
 python recap.py --so-coletar          # só os dados do git da semana (sem Ollama)
 python recap.py                       # relatório -> output/recap/recap_<data>.md
 python recap.py --dias 14 --roteiro   # roteiro 'Rafa: ... / Bruno: ...' p/ o Estúdio
+python recap.py --local               # roda aqui mesmo, sem a fila da API
 python critica.py README.md --foco "mais curto"
 python critica.py roteiro.txt --referencia pauta.md   # confere os fatos
 ```
@@ -285,6 +291,11 @@ python critica.py roteiro.txt --referencia pauta.md   # confere os fatos
   "relatorio"|"roteiro", "minutos"}`) e `POST /critica` (`{"texto",
   "foco", "referencia"}`) seguem o contrato do `/agencia`: `job_id` na hora,
   `/status` por polling, webhook opcional.
+- **Com a API no ar, o `recap.py` entra na fila dela** (`POST /recap` e
+  acompanha o `/status`), em vez de disputar a GPU com outro job. A API é
+  procurada em `NCX_API` (padrão `http://127.0.0.1:8000`); `--local` ou
+  `--raiz` rodam aqui mesmo. No roteiro, cada projeto vira um capítulo
+  (`## Projeto`), marcado por código.
 - **A coleta é código, não agente.** Os commits (`git log` de leitura) e a
   linha do PROJECTS.md entram no prompt já prontos, com teto de ~4,5 mil
   caracteres (corta commits antes de cortar projetos). Os três agentes
@@ -463,6 +474,12 @@ python podcast.py roteiro.txt --motor tom      # demonstração, sem baixar voz
   na abertura e **abaixa por crossfade** sob a fala, e normalização de pico.
   No encode do MP3, o `loudnorm` do FFmpeg (-16 LUFS, pico -1,5 dBTP) deixa
   todo episódio no mesmo volume, sem mexer no volume do player.
+
+- **Capítulos por bloco:** cada bloco da pauta entra no roteiro como uma
+  linha `## título` (o parser não lê como fala). O episódio sai com um
+  `notas.md` na pasta dele: duração, o minuto em que cada bloco começa e as
+  fontes (URLs) da pauta. Os capítulos não vão para dentro do MP3, porque o
+  player usado hoje não os mostra; o `notas.md` é o lugar deles.
 
 **Endpoints** (todos reaproveitam o registro de jobs e o `GET /status/{id}`):
 

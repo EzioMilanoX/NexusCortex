@@ -306,9 +306,13 @@ def test_gerar_recap_roteiro_normaliza_pelo_parser_do_estudio(tmp_path, monkeypa
         git=_git_falso(GIT_PADRAO), pasta_saida=tmp_path,
     )
     assert res["total_falas"] == 2
-    assert res["roteiro"].splitlines()[0] == "Rafa: Bom dia, revisão da semana!"
+    # Um capítulo por projeto, marcado por código: o Alfa abre o seu.
+    assert res["roteiro"].splitlines() == [
+        "## Abertura", "Rafa: Bom dia, revisão da semana!", "",
+        "## Alfa", "Bruno: O Alfa ganhou um chefe novo.",
+    ]
     assert res["arquivo"].endswith(".txt")
-    assert Path(res["arquivo"]).read_text(encoding="utf-8").startswith("Rafa:")
+    assert Path(res["arquivo"]).read_text(encoding="utf-8").startswith("## Abertura\nRafa:")
 
 
 @pytest.mark.parametrize("kwargs", [{"dias": 0}, {"dias": 999}, {"formato": "video"}])

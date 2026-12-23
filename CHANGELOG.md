@@ -6,6 +6,31 @@ Estúdio de Podcast e a API só no loopback, 2026-11-19).
 
 ## Ainda sem versão
 
+### Fila de um job por vez e capítulos por bloco (2026-12-23)
+
+- **Fila de um job por vez** (`fila.py`): `/agencia`, `/podcast`,
+  `/podcast/roteiro`, `/recap` e `/critica` entram numa fila única e rodam
+  um de cada vez, na ordem de chegada (dois jobs juntos disputavam a GPU e
+  ficavam os dois lentos). Na fila, o `/status` traz `posicao_fila` (1 = o
+  próximo) e `na_frente` (os que esperam antes + o que está rodando);
+  `GET /fila` mostra o job rodando e os que esperam. O Estúdio e o painel
+  mostram "N job(s) na frente", e no painel a espera na fila não conta no
+  timeout. A fachada `/v1` e o `/v1/nexus-assist` (síncronos) ficam fora.
+- **Revisão semanal na mesma fila:** com a API no ar (`GET /fila` responde em
+  `NCX_API`, padrão `http://127.0.0.1:8000`), `python recap.py` manda o
+  pedido para o `POST /recap` e acompanha pelo `/status`, em vez de disputar
+  a GPU. `--local` roda aqui mesmo; `--raiz` também (a API só usa a pasta
+  configurada nela).
+- **Capítulos por bloco, no `notas.md`:** o roteiro marca cada bloco com uma
+  linha `## título` (o parser não lê como fala), e o episódio sai com um
+  `notas.md` na pasta dele: duração, o minuto em que cada bloco começa e as
+  fontes (URLs) da pauta. O `/podcast/roteiro` devolve o roteiro com as
+  marcas e a lista `fontes`, que o Estúdio reenvia com o roteiro editado. Na
+  revisão semanal em roteiro, um capítulo por projeto, marcado por código (a
+  fala que cita o projeto primeiro abre o capítulo dele). Os capítulos **não
+  vão para dentro do MP3**: o player usado hoje não mostra capítulos.
+- Testes: 438 → 455 (+1 pulado), sem rede e sem Ollama.
+
 ### Volume de podcast e recap mais honesto (2026-12-22)
 
 - **Volume no padrão de podcast:** o MP3 do Estúdio sai com o `loudnorm` do

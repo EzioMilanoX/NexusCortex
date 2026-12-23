@@ -18,7 +18,12 @@ Uso:
   python recap.py                      # relatório dos últimos 7 dias
   python recap.py --dias 14 --roteiro  # roteiro para o Estúdio de Podcast
   python recap.py --so-coletar         # só a coleta (sem Ollama), na tela
-  python recap.py --raiz D:/outros     # outra pasta de projetos
+  python recap.py --raiz D:/outros     # outra pasta de projetos (roda aqui mesmo)
+  python recap.py --local              # roda aqui mesmo com a API no ar
+
+Com a API no ar (GET /fila responde em NCX_API, padrão http://127.0.0.1:8000),
+o recap entra na MESMA fila dos outros jobs (POST /recap) em vez de disputar a
+GPU com eles, e o CLI acompanha pelo /status até terminar.
 
 A pasta de projetos padrão é a pasta-mãe deste projeto (PersonalProjects);
 a variável NCX_PROJETOS troca. A API (POST /recap) usa SEMPRE essa pasta
@@ -29,13 +34,17 @@ tem autenticação e git log de pasta arbitrária seria vazamento de dados.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 import time
+import unicodedata
+import urllib.error
+import urllib.request
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -461,7 +470,10 @@ def gerar_recap(
         # O parser do Estúdio é a garantia de formato (o 7B desobedece às
         # vezes): o que se salva é exatamente o que o /podcast vai narrar.
         falas = estudio.parse_roteiro(bruto)
-        conteudo = "\n".join(f"{f.locutor}: {f.texto}" for f in falas) if falas else bruto
+        # Capítulos por bloco: um por projeto ("## Projeto" no roteiro, que o
+        # Estúdio lê e põe no notas.md do episódio).
+        falas = capitulos_por_projeto(falas, [e.nome for e in estados])
+        conteudo = estudio.roteiro_normalizado(falas) if falas else bruto
         arquivo = pasta / f"recap_roteiro_{carimbo}.txt"
         resultado.update(roteiro=conteudo, total_falas=len(falas))
     else:
@@ -473,6 +485,56 @@ def gerar_recap(
 
 
 ETAPAS_RECAP = ("Revisor", "Crítico", "Roteirista")
+
+
+def _sem_acento(texto: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFD", texto.casefold())
+        if unicodedata.category(c) != "Mn"
+    )
+
+
+def _apelidos(nome: str) -> list[str]:
+    """Jeitos de o roteiro citar o projeto: "NexusCortex(NCX)" -> o nome
+    inteiro, "NexusCortex", "NCX"; "S.E.A." também sem os pontos."""
+    base, _, resto = nome.partition("(")
+    candidatos = [nome, base, resto.rstrip(")")]
+    candidatos += [c.replace(".", "") for c in candidatos]
+    saida: list[str] = []
+    for c in candidatos:
+        c = _sem_acento(c.strip())
+        if len(c) >= 3 and c not in saida:
+            saida.append(c)
+    return saida
+
+
+def capitulos_por_projeto(falas: list, nomes: list[str]) -> list:
+    """Um capítulo por projeto na revisão semanal, marcado por CÓDIGO.
+
+    A fala que cita um projeto pela primeira vez abre o capítulo dele; as
+    seguintes ficam nele até outro projeto novo aparecer. O que vem antes do
+    primeiro projeto é a "Abertura". Citar de novo um projeto que já teve
+    capítulo não reabre (o roteiro costuma voltar a eles no fechamento).
+    Nenhum projeto citado: devolve as falas sem capítulo.
+    """
+    padroes = []
+    for nome in nomes:
+        apelidos = sorted(_apelidos(nome), key=len, reverse=True)
+        if apelidos:
+            rx = re.compile(r"(?<![\w])(?:" + "|".join(re.escape(a) for a in apelidos) + r")(?![\w])")
+            padroes.append((nome.partition("(")[0].strip() or nome, rx))
+    vistos: set[str] = set()
+    atual = "Abertura"
+    saida = []
+    for fala in falas:
+        texto = _sem_acento(fala.texto)
+        novos = [(m.start(), titulo) for titulo, rx in padroes
+                 if titulo not in vistos and (m := rx.search(texto))]
+        if novos:
+            atual = min(novos)[1]  # o citado primeiro na fala
+            vistos.add(atual)
+        saida.append(replace(fala, capitulo=atual))
+    return saida if vistos else list(falas)  # nenhum projeto citado: sem capítulos
 
 
 def relatorio_de_etapas(saida, nomes: list[str], tempos: dict[str, float], resumo: str) -> str:
@@ -505,6 +567,77 @@ def relatorio_de_etapas(saida, nomes: list[str], tempos: dict[str, float], resum
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Pela API: a revisão entra na fila de um job por vez (fila.py)
+# ---------------------------------------------------------------------------
+API_PADRAO = "http://127.0.0.1:8000"
+INTERVALO_POLL_S = 5
+ESPERA_MAX_S = 4 * 3600  # chute: fila cheia + recap longo; depois disso desiste de esperar
+
+
+def api_base() -> str:
+    return (os.environ.get("NCX_API") or API_PADRAO).rstrip("/")
+
+
+def _http_json(url: str, corpo: dict | None = None, timeout: float = 10) -> dict:
+    dados = json.dumps(corpo).encode("utf-8") if corpo is not None else None
+    req = urllib.request.Request(
+        url, data=dados, headers={"Content-Type": "application/json"},
+        method="POST" if corpo is not None else "GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def api_no_ar(base: str, http=_http_json) -> bool:
+    """A API do Cortexus responde (e tem a fila)? Qualquer falha = não."""
+    try:
+        return isinstance(http(f"{base}/fila", None, 2), dict)
+    except (OSError, ValueError):
+        return False
+
+
+def recap_pela_api(
+    base: str,
+    dias: int,
+    formato: str,
+    minutos: int,
+    http=_http_json,
+    dormir: Callable[[float], None] = time.sleep,
+    relogio: Callable[[], float] = time.monotonic,
+    avisar: Callable[[str], None] = print,
+) -> dict:
+    """POST /recap e acompanha o /status até concluir. Devolve o job final.
+    Levanta ErroRecap em erro do job, recusa da API ou espera longa demais."""
+    try:
+        resp = http(f"{base}/recap", {"dias": dias, "formato": formato, "minutos": minutos})
+    except urllib.error.HTTPError as erro:
+        raise ErroRecap(f"a API recusou o recap: HTTP {erro.code}") from erro
+    job_id = resp["job_id"]
+    avisar(f"[Recap] Na fila da API (job {job_id[:8]}); acompanhando pelo /status.")
+    limite = relogio() + ESPERA_MAX_S
+    ultimo = None
+    while relogio() < limite:
+        try:
+            job = http(f"{base}/status/{job_id}")
+        except (OSError, ValueError):
+            dormir(INTERVALO_POLL_S)
+            continue  # falha pontual: tenta de novo
+        estado = job.get("status")
+        rotulo = (f"na fila, {job['na_frente']} job(s) na frente"
+                  if estado == "na_fila" and job.get("na_frente") else estado)
+        if rotulo != ultimo:
+            avisar(f"[Recap] {rotulo}")
+            ultimo = rotulo
+        if estado == "concluido":
+            return job
+        if estado == "erro":
+            raise ErroRecap(job.get("detalhe") or "o job falhou sem detalhe")
+        dormir(INTERVALO_POLL_S)
+    raise ErroRecap(f"o job {job_id} passou de {ESPERA_MAX_S // 3600} h sem concluir "
+                    f"(continua na API: GET /status/{job_id})")
+
+
 def main_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python recap.py",
@@ -518,12 +651,23 @@ def main_cli(argv: list[str] | None = None) -> int:
                         help="pasta dos projetos (padrão: NCX_PROJETOS ou a pasta-mãe)")
     parser.add_argument("--so-coletar", action="store_true",
                         help="só mostra os dados coletados do git; não chama o Ollama")
+    parser.add_argument("--local", action="store_true",
+                        help="roda aqui mesmo, sem passar pela fila da API")
     args = parser.parse_args(argv)
     raiz = Path(args.raiz) if args.raiz else raiz_padrao()
+    formato = "roteiro" if args.roteiro else "relatorio"
 
     try:
         if args.so_coletar:
             print(resumo_para_prompt(coletar_estado(raiz, args.dias), args.dias))
+            return 0
+
+        # A API usa a pasta configurada nela; com --raiz o recap roda aqui.
+        base = api_base()
+        if not args.local and not args.raiz and api_no_ar(base):
+            res = recap_pela_api(base, args.dias, formato, args.minutos)
+            res["arquivo"] = res.get("arquivo_salvo") or res.get("arquivo")
+            _imprimir_fim(res, args.roteiro)
             return 0
 
         problema = main.diagnostico_ollama()
@@ -534,16 +678,16 @@ def main_cli(argv: list[str] | None = None) -> int:
         print(f"[Recap] {medicao.mensagem}")
         if not medicao.ok:
             return 1
-        res = gerar_recap(
-            args.dias,
-            "roteiro" if args.roteiro else "relatorio",
-            minutos=args.minutos,
-            raiz=raiz,
-        )
+        res = gerar_recap(args.dias, formato, minutos=args.minutos, raiz=raiz)
     except ErroRecap as erro:
         print(f"[Recap] ERRO: {erro}")
         return 1
 
+    _imprimir_fim(res, args.roteiro)
+    return 0
+
+
+def _imprimir_fim(res: dict, roteiro: bool) -> None:
     print(f"\n[Recap] Concluído! Arquivo salvo em: {res['arquivo']}")
     tempos = res.get("tempos") or {}
     if tempos:
@@ -551,10 +695,9 @@ def main_cli(argv: list[str] | None = None) -> int:
               + " | ".join(f"{nome} {seg:.0f}s" for nome, seg in tempos.items()))
     if res.get("arquivo_etapas"):
         print(f"[Recap] Saída de cada agente (Revisor x Crítico): {res['arquivo_etapas']}")
-    if args.roteiro:
+    if roteiro:
         print(f"[Recap] Para narrar: python podcast.py \"{res['arquivo']}\" --motor piper "
               f"--titulo \"Revisão semanal\" --album \"Revisão semanal\" --player")
-    return 0
 
 
 if __name__ == "__main__":

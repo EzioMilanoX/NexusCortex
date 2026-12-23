@@ -692,7 +692,7 @@ def _rodar_blocos(**campos):
 def test_escrever_em_blocos_devolve_o_contrato(blocos):
     _, falso = blocos
     job_id, saida = _rodar_blocos()
-    assert set(saida) == {"falas", "bruto", "pauta", "blocos", "arquivo_roteiro"}
+    assert set(saida) == {"falas", "bruto", "pauta", "blocos", "arquivo_roteiro", "fontes"}
     assert saida["blocos"] == 3 and len(falso.prompts) == 3
     assert saida["pauta"] == PAUTA_FAKE
     assert saida["arquivo_roteiro"] == "output/pauta.txt"
@@ -723,7 +723,9 @@ def test_escrever_em_blocos_marca_o_bloco_que_falhou(blocos, monkeypatch):
 
     monkeypatch.setattr(api, "criar_llm", _LLMQueFalhaNoPrimeiro)
     _, saida = _rodar_blocos()
-    assert saida["bruto"].startswith("[bloco 1 falhou: timeout do Ollama]")
+    cabecalho, marca = saida["bruto"].splitlines()[:2]
+    assert cabecalho.startswith("## ")               # o capítulo do bloco continua marcado
+    assert marca == "[bloco 1 falhou: timeout do Ollama]"
     assert len(saida["falas"]) == 4                 # blocos 2 e 3 sobreviveram
 
 

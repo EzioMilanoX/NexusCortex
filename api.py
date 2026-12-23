@@ -27,7 +27,9 @@ LAN) entrega esse terminal a qualquer um na rede e o servidor avisa no boot.
 
 Endpoints:
   POST /agencia                 {"tema": "...", "webhook_url": "http://... (opcional)"}
-  GET  /status/{job_id}         situação e resultado do job (agência OU podcast)
+  GET  /status/{job_id}         situação e resultado do job (agência OU podcast);
+                                na fila, traz posicao_fila e na_frente
+  GET  /fila                    o job rodando e os que esperam (um job por vez)
   GET  /jobs/historico          últimos jobs (SQLite) e quanto cada tipo leva
   POST /podcast                 {"tema": ...} ou {"roteiro": ...} -> episódio
   GET  /podcast/vozes           catálogo pt-BR e quais vozes já estão em disco
@@ -64,6 +66,7 @@ from pydantic import BaseModel
 
 import citacoes
 import critica
+import fila
 import gpu
 import podcast as estudio
 import recap
@@ -97,6 +100,10 @@ _MAX_JOBS_GUARDADOS = 100
 
 _banco_jobs: storage.BancoJobs | None = None
 _banco_lock = threading.Lock()
+
+# Fila de um job por vez (fila.py): dois jobs juntos disputam a GPU e ficam os
+# dois lentos. Todo endpoint de job passa por _agendar em vez de add_task direto.
+_fila = fila.FilaSerial()
 # Campos de arquivo que o job vai preenchendo; o primeiro presente vira o
 # "arquivo" da etapa no banco.
 _CAMPOS_ARQUIVO = (
@@ -167,6 +174,9 @@ class PedidoPodcast(BaseModel):
     # Copia o MP3 para a pasta que o player lê. A pasta é a do SERVIDOR
     # (NCX_PASTA_PLAYER): o cliente só liga ou desliga, nunca manda caminho.
     enviar_ao_player: bool = False
+    # Fontes (URLs) da pauta, para o notas.md do episódio. O /podcast/roteiro
+    # devolve a lista e o estúdio manda de volta junto com o roteiro editado.
+    fontes: list[str] | None = None
 
 
 class NexusAssist(BaseModel):
@@ -373,6 +383,12 @@ def _registrar_job(tema: str, **extras) -> str:
     return job_id
 
 
+def _agendar(tarefas: BackgroundTasks, job_id: str, funcao, *args) -> None:
+    """Põe o job na fila serial e agenda quem a drena (um job por vez)."""
+    _fila.enfileirar(job_id, funcao, *args)
+    tarefas.add_task(_fila.drenar)
+
+
 def _validar_webhook(url: str | None) -> None:
     if url and not url.lower().startswith(("http://", "https://")):
         raise HTTPException(
@@ -391,7 +407,9 @@ def executar_agencia(pedido: PedidoAgencia, tarefas: BackgroundTasks):
     _validar_webhook(pedido.webhook_url)
     job_id = _registrar_job(pedido.tema)
 
-    tarefas.add_task(
+    _agendar(
+        tarefas,
+        job_id,
         _rodar_agencia,
         job_id,
         pedido.tema,
@@ -424,7 +442,17 @@ def status_job(job_id: str):
         job = banco.job(job_id) if banco is not None else None
     if job is None:
         raise HTTPException(status_code=404, detail="job_id desconhecido")
+    posicao = _fila.posicao(job_id)
+    if posicao is not None:
+        job["posicao_fila"] = posicao              # 1 = o próximo a rodar
+        job["na_frente"] = _fila.na_frente(job_id)  # esperando antes + o que roda
     return job
+
+
+@app.get("/fila")
+def estado_fila():
+    """O job que está rodando e os que esperam, na ordem (um job por vez)."""
+    return _fila.estado()
 
 
 @app.get("/jobs/historico")
@@ -487,6 +515,7 @@ def _rodar_podcast(job_id: str, pedido: PedidoPodcast, trilha: Path | None) -> N
         apresentadores = estudio.montar_apresentadores(pedido.vozes)
 
         roteiro = pedido.roteiro.strip()
+        fontes = list(pedido.fontes or [])
         if roteiro:
             _atualizar_job(job_id, status="sintetizando", origem_roteiro="colado")
         else:
@@ -499,6 +528,7 @@ def _rodar_podcast(job_id: str, pedido: PedidoPodcast, trilha: Path | None) -> N
             )
             saida = escrever(job_id, pedido, apresentadores)
             roteiro = saida["bruto"]
+            fontes = saida["fontes"]
             _atualizar_job(
                 job_id,
                 status="sintetizando",
@@ -515,11 +545,14 @@ def _rodar_podcast(job_id: str, pedido: PedidoPodcast, trilha: Path | None) -> N
             trilha=trilha,
             album=pedido.album,
             pasta_player=estudio.pasta_player_padrao() if pedido.enviar_ao_player else None,
+            fontes=fontes,
         )
         campos = {
             "arquivo_wav": resultado["arquivo_wav"],
             "arquivo_mp3": resultado["arquivo_mp3"],
             "arquivo_roteiro": resultado["arquivo_roteiro"],
+            "arquivo_notas": resultado["arquivo_notas"],
+            "capitulos": resultado["capitulos"],
             "duracao": resultado["duracao"],
             "total_falas": resultado["total_falas"],
             "falas": resultado["falas"],
@@ -605,7 +638,7 @@ def criar_podcast(pedido: PedidoPodcast, tarefas: BackgroundTasks):
     job_id = _registrar_job(
         pedido.tema or (pedido.titulo or "roteiro colado"), tipo="podcast"
     )
-    tarefas.add_task(_rodar_podcast, job_id, pedido, trilha)
+    _agendar(tarefas, job_id, _rodar_podcast, job_id, pedido, trilha)
     return {
         "status": "Recebido! Produzindo o episódio...",
         "job_id": job_id,
@@ -650,6 +683,9 @@ def _escrever_em_blocos(job_id: str, pedido: PedidoPodcast, apresentadores) -> d
             status="escrevendo_roteiro",
             etapa=f"bloco {indice} de {len(blocos)}",
         )
+        # Capítulos por bloco: "## título" antes das falas do bloco. O parser
+        # não lê como fala; a montagem guarda o minuto em que o bloco começa.
+        cabecalho = f"## {estudio.titulo_do_bloco(bloco)}"
         try:
             texto = llm.call(
                 estudio.prompt_bloco(
@@ -665,9 +701,9 @@ def _escrever_em_blocos(job_id: str, pedido: PedidoPodcast, apresentadores) -> d
         except Exception as erro:
             # Um bloco que falha não derruba o episódio: os outros já escritos
             # continuam valendo, e o usuário completa o buraco na mão no editor.
-            partes.append(f"[bloco {indice} falhou: {erro}]")
+            partes.append(f"{cabecalho}\n[bloco {indice} falhou: {erro}]")
             continue
-        partes.append(texto or "")
+        partes.append(f"{cabecalho}\n{texto or ''}")
         # Reparseia o acumulado a cada bloco para (a) alimentar a continuidade
         # do próximo com falas JÁ limpas e (b) deduplicar nas emendas.
         falas = estudio.parse_roteiro("\n".join(partes))
@@ -678,6 +714,7 @@ def _escrever_em_blocos(job_id: str, pedido: PedidoPodcast, apresentadores) -> d
         "pauta": pauta_bruta,
         "blocos": len(blocos),
         "arquivo_roteiro": res["arquivo"],
+        "fontes": estudio.extrair_fontes(pauta_bruta),
     }
 
 
@@ -702,6 +739,7 @@ def _escrever_em_passe_unico(job_id: str, pedido: PedidoPodcast, apresentadores)
         "pauta": None,
         "blocos": 1,
         "arquivo_roteiro": res["arquivo"],
+        "fontes": estudio.extrair_fontes(bruto),
     }
 
 
@@ -724,7 +762,9 @@ def _rodar_roteiro(job_id: str, pedido: PedidoPodcast) -> None:
         # exatamente o que vai virar áudio — sem surpresa entre o que ele leu
         # e o que o sintetizador recebeu.
         campos = {
-            "roteiro": "\n".join(f"{f.locutor}: {f.texto}" for f in falas),
+            # Com "## título" por bloco: reenviado ao /podcast, vira notas.md.
+            "roteiro": estudio.roteiro_normalizado(falas),
+            "fontes": saida["fontes"],
             "roteiro_bruto": saida["bruto"],
             "pauta": saida["pauta"],
             "blocos": saida["blocos"],
@@ -771,7 +811,7 @@ def escrever_roteiro(pedido: PedidoPodcast, tarefas: BackgroundTasks):
         raise HTTPException(status_code=503, detail=problema)
 
     job_id = _registrar_job(pedido.tema, tipo="roteiro")
-    tarefas.add_task(_rodar_roteiro, job_id, pedido)
+    _agendar(tarefas, job_id, _rodar_roteiro, job_id, pedido)
     return {
         "status": "Recebido! Escrevendo o roteiro...",
         "job_id": job_id,
@@ -1163,7 +1203,9 @@ def executar_recap(pedido: PedidoRecap, tarefas: BackgroundTasks):
         raise HTTPException(status_code=503, detail=problema)
 
     job_id = _registrar_job(f"recap de {pedido.dias} dias", tipo="recap")
-    tarefas.add_task(
+    _agendar(
+        tarefas,
+        job_id,
         _rodar_especialista,
         job_id,
         pedido.webhook_url,
@@ -1190,7 +1232,9 @@ def executar_critica(pedido: PedidoCritica, tarefas: BackgroundTasks):
         raise HTTPException(status_code=503, detail=problema)
 
     job_id = _registrar_job(pedido.texto, tipo="critica")
-    tarefas.add_task(
+    _agendar(
+        tarefas,
+        job_id,
         _rodar_especialista,
         job_id,
         pedido.webhook_url,

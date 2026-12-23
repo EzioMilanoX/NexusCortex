@@ -67,7 +67,7 @@ import time
 import unicodedata
 import wave
 import zlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -119,6 +119,10 @@ class Fala:
 
     locutor: str
     texto: str
+    # Título do bloco/capítulo em que a fala está (linha "## título" no
+    # roteiro). Fica FORA da igualdade: duas falas com o mesmo texto são a
+    # mesma fala, esteja o roteiro marcado em capítulos ou não.
+    capitulo: str = field(default="", compare=False)
 
     def como_dict(self) -> dict:
         return {"speaker": self.locutor, "text": self.texto}
@@ -353,11 +357,17 @@ def parse_roteiro(bruto: str) -> list[Fala]:
         return via_json
 
     falas: list[Fala] = []
+    capitulo = ""
     for linha_bruta in bruto.splitlines():
         if _RE_ANDAIME_REACT.match(linha_bruta):
             continue
         linha = _RE_PREFIXO_FINAL.sub("", linha_bruta).strip()
         if not linha:
+            continue
+        # "## título" marca o início de um capítulo (um bloco da pauta, um
+        # projeto da revisão semanal). Não é diálogo: só etiqueta as falas.
+        if marca := _RE_CAPITULO.match(linha):
+            capitulo = marca.group(1).strip()[:LIMITE_TITULO_CAPITULO]
             continue
         # Cabeçalhos markdown, réguas e cercas de código não são diálogo.
         if linha.startswith(("#", "```", "~~~")) or re.fullmatch(r"[-=_*]{3,}", linha):
@@ -387,12 +397,12 @@ def parse_roteiro(bruto: str) -> list[Fala]:
         if eh_locutor:
             texto = _limpar_para_fala(casou.group("texto"))
             if texto:
-                falas.append(Fala(rotulo, texto))
+                falas.append(Fala(rotulo, texto, capitulo))
             elif falas:
                 # "Ana:" sozinha na linha, com o texto na linha seguinte. Só
                 # vale DEPOIS da primeira fala: no topo do arquivo, um rótulo
                 # sem texto é cabeçalho, não locutor.
-                falas.append(Fala(rotulo, ""))
+                falas.append(Fala(rotulo, "", capitulo))
         elif falas:
             continuacao = _limpar_para_fala(linha)
             if continuacao:
@@ -458,6 +468,93 @@ def _remover_repeticoes(falas: list[Fala]) -> list[Fala]:
                 continue
         limpas.append(fala)
     return limpas
+
+
+# ---------------------------------------------------------------------------
+# CAPÍTULOS — "## título" no roteiro -> início de cada bloco -> notas.md
+# ---------------------------------------------------------------------------
+# O player usado hoje não mostra capítulos de MP3 (conferido no código dele:
+# just_audio + audio_metadata_reader, nada de CHAP/CTOC). Então os capítulos
+# NÃO vão para dentro do MP3: vão para um notas.md ao lado do episódio, com o
+# minuto em que cada bloco começa e as fontes da pauta.
+_RE_CAPITULO = re.compile(r"^##\s+(\S.*)$")
+LIMITE_TITULO_CAPITULO = 80
+_RE_URL = re.compile(r"https?://[^\s<>()\[\]\"'`]+")
+
+
+def titulo_do_bloco(bloco: str, limite: int = 60) -> str:
+    """Título curto de um item da pauta ("O que é | fatos..." -> "O que é")."""
+    texto = " ".join((bloco or "").split())
+    titulo = texto.split("|", 1)[0].strip(" .:-–—")
+    if not titulo:
+        return "Bloco"
+    if len(titulo) > limite:
+        titulo = titulo[:limite].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+    return titulo
+
+
+def extrair_fontes(texto: str, limite: int = 30) -> list[str]:
+    """URLs citadas (sem repetir, na ordem), sem a pontuação final colada."""
+    fontes: list[str] = []
+    for url in _RE_URL.findall(texto or ""):
+        url = url.rstrip(".,;:!?")
+        if url not in fontes:
+            fontes.append(url)
+    return fontes[:limite]
+
+
+def roteiro_normalizado(falas: list[Fala]) -> str:
+    """'Locutor: texto' por linha, com '## título' onde o capítulo muda.
+    É o texto que volta para o editor: reenviado ao /podcast, os capítulos
+    continuam lá."""
+    linhas: list[str] = []
+    atual = ""
+    for fala in falas:
+        if fala.capitulo and fala.capitulo != atual:
+            if linhas:
+                linhas.append("")
+            linhas.append(f"## {fala.capitulo}")
+            atual = fala.capitulo
+        linhas.append(f"{fala.locutor}: {fala.texto}")
+    return "\n".join(linhas)
+
+
+def capitulos(falas: list[Fala], inicios: list[float]) -> list[dict]:
+    """[{"titulo", "inicio"}] — um por sequência de falas do mesmo capítulo.
+    Sem nenhuma marca no roteiro, lista vazia. Falas antes da primeira marca
+    viram "Abertura"."""
+    if not any(f.capitulo for f in falas):
+        return []
+    saida: list[dict] = []
+    anterior = None
+    for indice, fala in enumerate(falas):
+        titulo = fala.capitulo or "Abertura"
+        if titulo != anterior:
+            inicio = inicios[indice] if indice < len(inicios) else 0.0
+            saida.append({"titulo": titulo, "inicio": round(inicio, 2)})
+            anterior = titulo
+    return saida
+
+
+def _minutos_segundos(segundos: float) -> str:
+    total = int(round(segundos))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def notas_md(
+    titulo: str, duracao: float, caps: list[dict], fontes: list[str] | None = None
+) -> str:
+    """O notas.md do episódio: duração, onde começa cada bloco, fontes."""
+    linhas = [f"# {titulo}", "", f"Duração: {_minutos_segundos(duracao)}", ""]
+    if caps:
+        linhas += ["## Blocos", ""]
+        linhas += [f"- {_minutos_segundos(c['inicio'])} — {c['titulo']}" for c in caps]
+        linhas.append("")
+    if fontes:
+        linhas += ["## Fontes", ""]
+        linhas += [f"- {url}" for url in fontes]
+        linhas.append("")
+    return "\n".join(linhas)
 
 
 def roteiro_para_json(falas: list[Fala], *, indent: int = 2) -> str:
@@ -1160,17 +1257,21 @@ def montar_programa(
          quando a fala começa (o "duck" clássico), subindo de novo no fim;
       6. normalização de pico do programa inteiro.
 
-    Devolve {"arquivo", "duracao", "taxa"}.
+    Devolve {"arquivo", "duracao", "taxa", "inicios"} — `inicios` é o
+    segundo em que cada segmento começa no programa (para os capítulos).
     """
     if not segmentos:
         raise ErroPodcast("Nenhum trecho de áudio para montar o programa.")
 
     partes: list[np.ndarray] = []
+    inicios: list[float] = []   # segundo em que cada segmento começa (na fala)
+    amostras = 0
     anterior: str | None = None
     for indice, caminho in enumerate(segmentos):
         sinal, taxa_origem = ler_wav(caminho)
         sinal = reamostrar(sinal, taxa_origem, taxa)
         if sinal.size == 0:
+            inicios.append(amostras / float(taxa))
             continue
         if equalizar_vozes:
             sinal = equalizar(sinal, taxa)
@@ -1180,7 +1281,10 @@ def montar_programa(
             atual = locutores[indice] if locutores and indice < len(locutores) else None
             trocou = atual is not None and anterior is not None and atual != anterior
             partes.append(silencio(pausa_troca if trocou else pausa, taxa))
+            amostras += partes[-1].size
+        inicios.append(amostras / float(taxa))
         partes.append(sinal)
+        amostras += sinal.size
         anterior = locutores[indice] if locutores and indice < len(locutores) else None
 
     if not partes:
@@ -1188,11 +1292,13 @@ def montar_programa(
 
     fala = normalizar(np.concatenate(partes), pico=0.80)
 
+    deslocamento = 0.0
     if trilha is None:
         programa = normalizar(fala, pico=0.89)
     else:
         inicio_fala = max(0.0, intro)
         n_intro = int(inicio_fala * taxa)
+        deslocamento = n_intro / float(taxa)
         n_outro = int(max(0.0, outro) * taxa)
         total = n_intro + fala.size + n_outro
 
@@ -1229,6 +1335,8 @@ def montar_programa(
         "arquivo": Path(destino),
         "duracao": round(programa.size / float(taxa), 2),
         "taxa": taxa,
+        # Com trilha, a fala entra depois da introdução.
+        "inicios": [round(t + deslocamento, 3) for t in inicios],
     }
 
 
@@ -1469,6 +1577,7 @@ def gerar_podcast(
     album: str | None = None,
     pasta_player: Path | None = None,
     dicionario: pronuncia.Dicionario | None = None,
+    fontes: list[str] | None = None,
     **opcoes_estudio,
 ) -> dict:
     """Roteiro cru -> episódio pronto. É o ponto de entrada do estúdio.
@@ -1484,6 +1593,9 @@ def gerar_podcast(
     (`pronuncia.aplicar`); o roteiro.json guarda o texto ORIGINAL. O MP3 sai
     com tags ID3 e capa; com `pasta_player`, uma cópia vai para
     `<pasta>/<álbum>/` (ver `enviar_para_player`).
+
+    Capítulos: linhas "## título" no roteiro marcam onde cada bloco começa;
+    o `notas.md` da pasta do episódio lista o minuto de cada um e as `fontes`.
     """
     falas = parse_roteiro(roteiro)
     if not falas:
@@ -1520,6 +1632,14 @@ def gerar_podcast(
     roteiro_json = pasta / "roteiro.json"
     roteiro_json.write_text(roteiro_para_json(falas), encoding="utf-8")
 
+    caps = capitulos([f for f, _ in dupla], programa.get("inicios") or [])
+    fontes_ok = [str(u)[:500] for u in (fontes or [])][:30]
+    notas = pasta / "notas.md"
+    notas.write_text(
+        notas_md(titulo or "Episódio Cortexus", programa["duracao"], caps, fontes_ok),
+        encoding="utf-8",
+    )
+
     tags = tags_do_episodio(titulo, album)
     capa = gerar_capa(pasta / "capa.png", tags["title"])
     mp3 = exportar_mp3(programa["arquivo"], tags=tags, capa=capa)
@@ -1545,6 +1665,8 @@ def gerar_podcast(
         "arquivo_wav": str(programa["arquivo"]),
         "arquivo_mp3": str(mp3) if mp3 else None,
         "arquivo_roteiro": str(roteiro_json),
+        "arquivo_notas": str(notas),
+        "capitulos": caps,
         "duracao": programa["duracao"],
         "motor": motor_tts.nome,
         "falas": [
@@ -1619,6 +1741,7 @@ def main(argv: list[str] | None = None) -> int:
           f"de áudio | síntese e montagem em {gasto:.0f}s")
     print(f"     WAV: {resultado['arquivo_wav']}")
     print(f"     MP3: {resultado['arquivo_mp3'] or '(FFmpeg ausente)'}")
+    print(f"     Notas: {resultado['arquivo_notas']} ({len(resultado['capitulos'])} blocos)")
     if resultado["arquivo_no_player"]:
         print(f"     Player: {resultado['arquivo_no_player']}")
     if resultado["aviso_player"]:

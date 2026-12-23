@@ -113,9 +113,15 @@ def rodar_agencia(payload: dict, status, timeout_job: int) -> dict:
         except requests.RequestException:
             continue  # falha transitória — tenta de novo no próximo ciclo
         estado = job.get("status")
-        if estado != ultimo_estado:
-            status.write(rotulos.get(estado, estado))
-            ultimo_estado = estado
+        if estado == "na_fila":
+            # Um job por vez (fila.py): a espera na fila não conta no timeout.
+            limite = time.monotonic() + timeout_job
+        rotulo = rotulos.get(estado, estado)
+        if estado == "na_fila" and job.get("na_frente"):
+            rotulo = f"⏳ Na fila… {job['na_frente']} job(s) na frente"
+        if rotulo != ultimo_estado:
+            status.write(rotulo)
+            ultimo_estado = rotulo
         if estado == "concluido":
             return job
         if estado == "erro":
